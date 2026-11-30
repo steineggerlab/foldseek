@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-  workflow_dispatch:
 
 jobs:
   build:
@@ -17,17 +16,15 @@ jobs:
       - name: Dependencies
         run: |
           brew install -f --overwrite libomp
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Build
         run: |
           mkdir -p build
+          rustup update
           cd build
           LIBOMP=$(brew --prefix libomp)
           cmake \
             -DCMAKE_BUILD_TYPE=Release \
-            -DHAVE_ARM8=1 \
             -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP}/include" \
             -DOpenMP_C_LIB_NAMES=omp \
             -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP}/include" \
@@ -37,4 +34,20 @@ jobs:
           make -j$(sysctl -n hw.ncpu)
 
       - name: Test
-        run: ./regression/run_regression.sh ./build/src/foldseek SCRATCH
+        run: ./util/regression/run_regression.sh ./build/src/mmseqs SCRATCH
+
+      - name: Build 64-bit ID configuration
+        run: |
+          mkdir -p build-int64
+          cd build-int64
+          LIBOMP=$(brew --prefix libomp)
+          cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMMSEQS_INT64_IDS=1 \
+            -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP}/include" \
+            -DOpenMP_C_LIB_NAMES=omp \
+            -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP}/include" \
+            -DOpenMP_CXX_LIB_NAMES=omp \
+            -DOpenMP_omp_LIBRARY=${LIBOMP}/lib/libomp.a \
+            ..
+          make -j$(sysctl -n hw.ncpu)

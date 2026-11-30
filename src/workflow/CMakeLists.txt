@@ -1,21 +1,23 @@
 set(workflow_source_files
-        workflow/StructureCluster.cpp
-        workflow/StructureClusterUpdate.cpp
-        workflow/StructureIndex.cpp
-        workflow/StructureSearch.cpp
-        workflow/StructureRbh.cpp
-        workflow/EasyStructureRbh.cpp
-        workflow/EasyStructureSearch.cpp
-        workflow/EasyStructureCluster.cpp
-        workflow/EasyMultimerSearch.cpp
-        workflow/MultimerSearch.cpp
-        workflow/MultimerCluster.cpp
-        workflow/EasyMultimerCluster.cpp
-        workflow/CreateDimerDb.cpp
-        workflow/InterfaceSearch.cpp
-        workflow/EasyInterfaceSearch.cpp
-        workflow/InterfaceCluster.cpp
-        workflow/EasyInterfaceCluster.cpp
-        workflow/StructTTYView.cpp
+        workflow/Cluster.cpp
+        workflow/ClusterUpdate.cpp
+        workflow/Databases.cpp
+        workflow/Linclust.cpp
+        workflow/EasySearch.cpp
+        workflow/EasyRbh.cpp
+        workflow/EasyCluster.cpp
+        workflow/EasyLinclust.cpp
+        workflow/EasyProteomecluster.cpp
+        workflow/EasyProteomesearch.cpp
+        workflow/Enrich.cpp
+        workflow/Linsearch.cpp
+        workflow/Map.cpp
+        workflow/Rbh.cpp
+        workflow/Search.cpp
+        workflow/Taxonomy.cpp
+        workflow/PickConsensusRep.cpp
+        workflow/PickConsensusRepFast.cpp
+        workflow/EasyTaxonomy.cpp
+        workflow/CreateIndex.cpp
         PARENT_SCOPE
         )

@@ -15,7 +15,7 @@ abspath() {
 
 REPO="$(abspath "$1")"
 BUILD="$(abspath "$2")"
-BINARY_NAME="${3:-foldseek}"
+BINARY_NAME="${3:-mmseqs}"
 CPUS=${4:-$(nproc --all 2>/dev/null || sysctl -n hw.ncpu)}
 
 if [ ! -d "$REPO" ]; then
@@ -23,7 +23,7 @@ if [ ! -d "$REPO" ]; then
     exit 1
 fi
 
-ALLOWED_DL_LIBS="Accelerate|Foundation|Metal|lib(System\.B|z|bz2|c\+\+|objc)\."
+ALLOWED_DL_LIBS="lib(System\.B|z|bz2|c\+\+|objc)\."
 
 export MACOSX_DEPLOYMENT_TARGET=10.15
 
@@ -55,7 +55,7 @@ cmake \
     -DCMAKE_C_FLAGS="-arch x86_64" -DCMAKE_CXX_FLAGS="-arch x86_64" -DCMAKE_ASM_FLAGS="-arch arm64" \
     -DBUILD_SHARED_LIBS=OFF -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
     -DOpenMP_C_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP_AMD64}" -DOpenMP_C_LIB_NAMES=omp -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I${LIBOMP_AMD64}" -DOpenMP_CXX_LIB_NAMES=omp -DOpenMP_omp_LIBRARY=${LIBOMP_AMD64}/libomp.a \
-    -DRust_CARGO_TARGET=x86_64-apple-darwin -DGGML_METAL=OFF \
+    -DRust_CARGO_TARGET=x86_64-apple-darwin \
     "$REPO"
 make -j${CPUS}
 
