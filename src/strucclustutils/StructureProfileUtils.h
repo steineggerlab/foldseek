@@ -9,12 +9,10 @@ struct ResolvedStructureProfileDbs {
     std::string ssTargetDb;
     std::string ss12InputDb;
     std::string ss12TargetDb;
-    bool removeSplitTmp;
 };
 
 ResolvedStructureProfileDbs resolveStructureProfileDbs(LocalParameters &par,
-                                                       const std::string &db2NoIndexName,
-                                                       bool disableSs12Profile);
+                                                       const std::string &db2NoIndexName);
 
 std::string createAaProfileParameters(LocalParameters &par);
 std::string create3DiProfileParameters(LocalParameters &par);
