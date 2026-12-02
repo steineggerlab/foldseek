@@ -1,0 +1,572 @@
+diff --git a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
+index abb99a35..b529af53 100644
+--- a/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -36,9 +36,13 @@ struct fattn_mma_config {
+     }                                                                                                                                                              \
+ 
+ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_ampere(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32,  8, 128, 2, 128,  16,  16,  16, 2, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 2, 128,  32,  32,  32, 2, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 16, 128, 2,  64,  16,  16,  16, 2, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 128, 2,  64,  32,  32,  32, 2, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 32, 128, 2,  64,  16,  16,  16, 2, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 32, 128, 2,  64,  32,  32,  32, 2, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 64, 128, 2,  64,  16,  16,  16, 2, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 64, 128, 2,  64,  32,  32,  32, 2, true);
+ 
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80,  8, 128, 2, 128,  40,  40,  40, 2, true);
+@@ -125,9 +129,13 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
+ }
+ 
+ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_rdna(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32,  8, 128, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 2,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 16, 128, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 128, 2,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 32, 128, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 32, 128, 2,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 64, 128, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 64, 128, 2,  64,  32,  32,  32, 1, true);
+ 
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80,  8,  64, 2,  32,  40,  40,  40, 1, true);
+@@ -177,9 +185,13 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
+ }
+ 
+ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_cdna(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32,  8, 128, 1,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64,  8, 128, 1,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 16, 256, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 16, 256, 2,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 32, 256, 2,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 32, 256, 2,  64,  32,  32,  32, 1, true);
++    GGML_CUDA_FATTN_MMA_CONFIG_CASE( 32,  32, 64, 256, 3,  64,  16,  16,  16, 1, true);
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 64,  64, 64, 256, 3,  64,  32,  32,  32, 1, true);
+ 
+     GGML_CUDA_FATTN_MMA_CONFIG_CASE( 80,  80,  8, 256, 2,  64,  40,  40,  40, 1, true);
+diff --git a/src/ggml-cuda/fattn-tile.cu b/src/ggml-cuda/fattn-tile.cu
+index e563729a..24d8b958 100644
+--- a/src/ggml-cuda/fattn-tile.cu
++++ b/src/ggml-cuda/fattn-tile.cu
+@@ -5,6 +5,10 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+     switch (K->ne[0]) {
++        case  32: {
++            GGML_ASSERT(V->ne[0] == K->ne[0]);
++            ggml_cuda_flash_attn_ext_tile_case< 32,  32>(ctx, dst);
++        } break;
+         case  40: {
+             GGML_ASSERT(V->ne[0] == K->ne[0]);
+             ggml_cuda_flash_attn_ext_tile_case< 40,  40>(ctx, dst);
+diff --git a/src/ggml-cuda/fattn-tile.cuh b/src/ggml-cuda/fattn-tile.cuh
+index 8981ab80..e007b4f8 100644
+--- a/src/ggml-cuda/fattn-tile.cuh
++++ b/src/ggml-cuda/fattn-tile.cuh
+@@ -19,6 +19,12 @@
+     }                                                                                                 \
+ 
+ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_fp16(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  2,  64, 2,  64,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  4, 128, 2,  64,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  8, 256, 2,  64,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 16, 256, 2,  64,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 32, 256, 2,  64,  32)
++
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  64,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  64,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  64,  40)
+@@ -88,6 +94,12 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
+ }
+ 
+ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_fp32(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  2,  64, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  4, 128, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  8, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 16, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 32, 256, 2,  32,  32)
++
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  32,  40)
+@@ -157,6 +169,13 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
+ }
+ 
+ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  2,  64, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  4, 128, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  8, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 16, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 32, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 64, 256, 2,  32,  32)
++
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  32,  40)
+@@ -235,6 +254,13 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
+ }
+ 
+ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd_rdna(const int DKQ, const int DV, const int ncols) {
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  2,  64, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  4, 128, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32,  8, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 16, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 32, 256, 2,  32,  32)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 32,  32, 64, 256, 2,  32,  32)
++
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  8, 256, 2,  32,  40)
+@@ -1341,6 +1367,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+     template void ggml_cuda_flash_attn_ext_tile_case              \
+     <DKQ, DV>(ggml_backend_cuda_context & ctx, ggml_tensor * dst) \
+ 
++extern DECL_FATTN_TILE_CASE( 32,  32);
+ extern DECL_FATTN_TILE_CASE( 40,  40);
+ extern DECL_FATTN_TILE_CASE( 64,  64);
+ extern DECL_FATTN_TILE_CASE( 72,  72);
+diff --git a/src/ggml-cuda/fattn.cu b/src/ggml-cuda/fattn.cu
+index d1fcf58c..5df488b2 100644
+--- a/src/ggml-cuda/fattn.cu
++++ b/src/ggml-cuda/fattn.cu
+@@ -294,6 +294,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+     const ggml_tensor * mask = dst->src[3];
+ 
+     switch (Q->ne[0]) {
++        case 32:
++            GGML_ASSERT(V->ne[0] == 32);
++            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 32,  32>(ctx, dst);
++            break;
+         case 64:
+             GGML_ASSERT(V->ne[0] == 64);
+             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 64,  64>(ctx, dst);
+@@ -574,6 +578,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     const int cc = ggml_cuda_info().devices[device].cc;
+ 
+     switch (K->ne[0]) {
++        case  32:
+         case  40:
+         case  64:
+         case  72:
+@@ -635,7 +640,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+ 
+     // If Turing tensor cores are available, use them:
+-    if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
++    static const bool d32_tile = getenv("GGML_FA_D32_TILE") != nullptr;
++    if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72
++        && !(d32_tile && Q->ne[0] == 32)) {
+         if (can_use_vector_kernel) {
+             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index e76ff312..79a2a8a7 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -1503,13 +1503,27 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ 
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     bool prefer_f32_output = false;
++    static const int f32out_env = getenv("GGML_CUDA_F32_OUTPUT")
++                                ? atoi(getenv("GGML_CUDA_F32_OUTPUT")) : -1;
+     if (compute_type == GGML_TYPE_F16) {
+         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     } else if (compute_type == GGML_TYPE_BF16) {
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+     }
+ 
+-    if (prefer_f32_output) {
++    if (f32out_env >= 0 && (compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16)) {
++        prefer_f32_output = (f32out_env == 1);
++    }
++
++    const bool dst_is_f16 = dst->type == GGML_TYPE_F16;
++    if (dst_is_f16) {
++        GGML_ASSERT(compute_type == GGML_TYPE_F16);
++        dst_ptr = (char *) dst->data;
++        cu_data_type    = CUDA_R_16F;
++        cu_compute_type = CUBLAS_COMPUTE_32F;
++        alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
++        beta  = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
++    } else if (prefer_f32_output) {
+         dst_ptr = (char *) dst_ddf;
+         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
+         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
+@@ -1607,8 +1621,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+     }
+ 
+-    // Convert output back to F32 if needed
+-    if (cu_data_type != CUDA_R_32F) {
++    if (cu_data_type != CUDA_R_32F && !dst_is_f16) {
+         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
+     }
+diff --git a/src/ggml-cuda/norm.cu b/src/ggml-cuda/norm.cu
+index 5543307b..7c8e4cdb 100644
+--- a/src/ggml-cuda/norm.cu
++++ b/src/ggml-cuda/norm.cu
+@@ -1,9 +1,10 @@
+ #include "norm.cuh"
++#include "convert.cuh"
+ #include <cstdint>
+ 
+-template <int block_size>
++template <int block_size, typename T_in = float, typename T_out = float>
+ static __global__ void norm_f32(
+-        const float * x, float * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
++        const T_in * x, T_out * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
+         const int64_t stride_sample, const float eps) {
+     const int nrows     = gridDim.x;
+     const int nchannels = gridDim.y;
+@@ -20,7 +21,7 @@ static __global__ void norm_f32(
+ 
+     ggml_cuda_pdl_sync();
+     for (int col = tid; col < ncols; col += block_size) {
+-        const float xi = x[col];
++        const float xi = ggml_cuda_cast<float>(x[col]);
+         mean_var.x += xi;
+         mean_var.y += xi * xi;
+     }
+@@ -34,7 +35,7 @@ static __global__ void norm_f32(
+     const float inv_std = rsqrtf(var + eps);
+ 
+     for (int col = tid; col < ncols; col += block_size) {
+-        dst[col] = (x[col] - mean) * inv_std;
++        dst[col] = ggml_cuda_cast<T_out>((ggml_cuda_cast<float>(x[col]) - mean) * inv_std);
+     }
+ }
+ 
+@@ -281,16 +282,17 @@ static __global__ void l2_norm_f32(
+     }
+ }
+ 
++template <typename T_in = float, typename T_out = float>
+ static void norm_f32_cuda(
+-        const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
++        const T_in * x, T_out * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
+         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+     const dim3 blocks_num(nrows, nchannels, nsamples);
+     if (ncols < 1024) {
+         const dim3 block_dims(WARP_SIZE, 1, 1);
+-        norm_f32<WARP_SIZE><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
++        norm_f32<WARP_SIZE, T_in, T_out><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+     } else {
+         const dim3 block_dims(1024, 1, 1);
+-        norm_f32<1024><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float2): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
++        norm_f32<1024, T_in, T_out><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float2): 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+     }
+ }
+ 
+@@ -440,12 +442,10 @@ static void l2_norm_f32_cuda(
+ 
+ void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+-    const float * src0_d = (const float *) src0->data;
+-    float * dst_d = (float *) dst->data;
+     cudaStream_t stream = ctx.stream();
+ 
+-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+-    GGML_ASSERT( dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
++    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);
+ 
+     GGML_TENSOR_UNARY_OP_LOCALS;
+ 
+@@ -459,7 +459,17 @@ void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t s02 = nb02 / ts0;
+     const int64_t s03 = nb03 / ts0;
+ 
+-    norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
++    const void * x = src0->data;
++    void       * d = dst->data;
++    if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
++        norm_f32_cuda((const half *) x, (half *) d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
++    } else if (src0->type == GGML_TYPE_F16) {
++        norm_f32_cuda((const half *) x, (float *) d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
++    } else if (dst->type == GGML_TYPE_F16) {
++        norm_f32_cuda((const float *) x, (half *) d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
++    } else {
++        norm_f32_cuda((const float *) x, (float *) d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
++    }
+ }
+ 
+ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+diff --git a/src/ggml-cuda/rope.cu b/src/ggml-cuda/rope.cu
+index e546fb65..9bae022c 100644
+--- a/src/ggml-cuda/rope.cu
++++ b/src/ggml-cuda/rope.cu
+@@ -196,6 +196,40 @@ static __global__ void rope_neox(const T *            x,
+     dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
+ }
+ 
++template <bool forward, bool has_ff, typename T, typename D>
++static __global__ void rope_neox_small(const T * x, D * dst, const int ne00, const int ne01, const int ne02,
++                                       const int s01, const int s02, const int s03,
++                                       const int s1, const int s2, const int s3, const int n_dims, const int nr,
++                                       const int32_t * pos, const float freq_scale, const float ext_factor,
++                                       const float attn_factor, const rope_corr_dims corr_dims,
++                                       const float theta_scale, const float * freq_factors) {
++    ggml_cuda_pdl_lc();
++    const int ip      = threadIdx.x;
++    const int row_dst = blockIdx.x*blockDim.y + threadIdx.y;
++    if (2*ip >= n_dims || row_dst >= nr) {
++        return;
++    }
++    const uint32_t i3 = row_dst / (ne01 * ne02);
++    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
++    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
++
++    const int idst = ip + i1 * s1  + i2 * s2  + i3 * s3;
++    const int ix   = ip + i1 * s01 + i2 * s02 + i3 * s03;
++    ggml_cuda_pdl_sync();
++
++    const int   iw          = 2*ip;
++    const float theta_base  = pos[i2]*powf(theta_scale, iw/2.0f);
++    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
++    float cos_theta;
++    float sin_theta;
++    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
++
++    const float x0 = x[ix];
++    const float x1 = x[ix + n_dims/2];
++    dst[idst]            = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
++    dst[idst + n_dims/2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
++}
++
+ template <bool forward, bool has_ff, typename T>
+ static __global__ void rope_multi(const T *            x,
+                                   T *                  dst,
+@@ -425,11 +459,29 @@ static void rope_neox_cuda(const T *            x,
+                            const bool           inplace,
+                            cudaStream_t         stream) {
+     GGML_ASSERT(ne00 % 2 == 0);
++    const float theta_scale = powf(freq_base, -2.0f / n_dims);
++
++    if (ne00 <= 64 && n_dims == ne00 && n_offs == 0 && set_rows_stride == 0 && !inplace
++            && getenv("GGML_CUDA_ROPE_NO_SMALL") == nullptr) {
++        const int npairs = ne00 / 2;
++        const int rows   = CUDA_ROPE_BLOCK_SIZE / npairs;
++        const dim3 sb_dims(npairs, rows, 1);
++        const dim3 sb_nums((nr + rows - 1) / rows, 1, 1);
++        const ggml_cuda_kernel_launch_params sp = {sb_nums, sb_dims, 0, stream};
++        if (freq_factors == nullptr) {
++            ggml_cuda_kernel_launch(rope_neox_small<forward, false, T, D>, sp, x, dst, ne00, ne01, ne02, s01, s02, s03,
++                s1, s2, s3, n_dims, nr, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors);
++        } else {
++            ggml_cuda_kernel_launch(rope_neox_small<forward, true, T, D>, sp, x, dst, ne00, ne01, ne02, s01, s02, s03,
++                s1, s2, s3, n_dims, nr, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors);
++        }
++        return;
++    }
++
+     const dim3 block_dims(1, CUDA_ROPE_BLOCK_SIZE, 1);
+     const int  n_blocks_x = (ne00 + 2 * CUDA_ROPE_BLOCK_SIZE - 1) / (2 * CUDA_ROPE_BLOCK_SIZE);
+     const dim3 block_nums(nr, n_blocks_x, 1);
+ 
+-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
+ 
+     if (freq_factors == nullptr) {
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8.cu
+index 6ae77bec..2ffb90cb 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_1-ncols2_8.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 1, 8);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 1, 8);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 1, 8);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 1, 8);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1.cu
+index 9d3cfd8e..01619207 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_1.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 16, 1);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 16, 1);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 16, 1);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 16, 1);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2.cu
+index 0c1a37fd..94dee950 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_2.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 16, 2);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 16, 2);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 16, 2);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 16, 2);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4.cu
+index d2415bfa..afb0a545 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_16-ncols2_4.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 16, 4);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 16, 4);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 16, 4);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 16, 4);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4.cu
+index 8eec1d74..9cc0eb57 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_4.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 2, 4);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 2, 4);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 2, 4);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 2, 4);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8.cu
+index 9f4bef11..8bba1a67 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_2-ncols2_8.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 2, 8);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 2, 8);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 2, 8);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 2, 8);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1.cu
+index 0543532e..2971d83a 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_1.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 32, 1);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 32, 1);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 32, 1);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 32, 1);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2.cu
+index d5a4d160..e97fc1be 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_32-ncols2_2.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 32, 2);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 32, 2);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 32, 2);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 32, 2);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2.cu
+index d8e7588c..f7a62a96 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_2.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 4, 2);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 4, 2);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 4, 2);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 4, 2);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4.cu
+index 3475dfea..fb955fb3 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_4.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 4, 4);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 4, 4);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 4, 4);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 4, 4);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8.cu
+index 859bea5c..f3046dbd 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_4-ncols2_8.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 4, 8);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 4, 8);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 4, 8);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 4, 8);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1.cu
+index 0d7a9c72..87dfb90e 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_64-ncols2_1.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 64, 1);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 64, 1);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 64, 1);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 64, 1);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1.cu
+index 9d5a9976..a330d9ea 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_1.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 8, 1);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 8, 1);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 8, 1);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 8, 1);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2.cu
+index e48e28c4..358aa079 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_2.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 8, 2);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 8, 2);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 8, 2);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 8, 2);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4.cu
+index 684cd25c..184271ad 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_4.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 8, 4);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 8, 4);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 8, 4);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 8, 4);
+diff --git a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8.cu b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8.cu
+index c975ce6b..7851dff1 100644
+--- a/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8.cu
++++ b/src/ggml-cuda/template-instances/fattn-mma-f16-instance-ncols1_8-ncols2_8.cu
+@@ -2,6 +2,7 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(32, 32, 8, 8);
+ DECL_FATTN_MMA_F16_CASE(64, 64, 8, 8);
+ DECL_FATTN_MMA_F16_CASE(80, 80, 8, 8);
+ DECL_FATTN_MMA_F16_CASE(96, 96, 8, 8);
+diff --git a/src/ggml-cuda/template-instances/fattn-tile-instance-dkq32-dv32.cu b/src/ggml-cuda/template-instances/fattn-tile-instance-dkq32-dv32.cu
+new file mode 100644
+index 00000000..5615d83b
+--- /dev/null
++++ b/src/ggml-cuda/template-instances/fattn-tile-instance-dkq32-dv32.cu
+@@ -0,0 +1,4 @@
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(32, 32);

@@ -9,3 +9,8 @@ cp -R "${TMP}/llama.cpp/ggml" lib/ggml
 cp "${TMP}/llama.cpp/LICENSE" lib/ggml/LICENSE
 git -C "${TMP}/llama.cpp" rev-parse --short=7 "${COMMIT}" > lib/ggml/VENDORED_FROM_LLAMACPP.txt
 rm -rf "${TMP}"
+# ModernProst's changes to the ggml CUDA kernels
+if ! git apply --directory=lib/ggml util/ggml-modernprost.patch; then
+    echo "util/ggml-modernprost.patch does not apply to this ggml, update it" >&2
+    exit 1
+fi
