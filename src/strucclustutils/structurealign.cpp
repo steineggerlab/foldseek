@@ -17,29 +17,11 @@
 #ifdef OPENMP
 #include <omp.h>
 #endif
+#include <cmath>
+#include <cstdint>
 #include <memory>
-#include <cstdio>
-#include <cstdlib>
 
-namespace {
-bool structureTraceEnabled() {
-    static const bool enabled = []() {
-        const char *value = std::getenv("FOLDSEEK_TRACE_PROFILE12");
-        return value != NULL && value[0] != '\0' && value[0] != '0';
-    }();
-    return enabled;
-}
-}
-
-#define TRACE_STRUCTURE(...) \
-    do { \
-        if (structureTraceEnabled()) { \
-            std::fprintf(stderr, __VA_ARGS__); \
-            std::fflush(stderr); \
-        } \
-    } while (0)
-
-// need for sorting the     results
+// need for sorting the results
 static bool compareHitsByStructureBits(const Matcher::result_t &first, const Matcher::result_t &second) {
     if (first.score != second.score) {
         return first.score > second.score;
@@ -51,6 +33,209 @@ static bool compareHitsByStructureBits(const Matcher::result_t &first, const Mat
 }
 
 
+struct StandinSettings {
+    int score;          // 0 TM-score, 1 lDDT, 2 sqrt(TM-score*lDDT)
+    double maxEvalue;
+    float newRegion;
+    size_t minShared;
+    int fallback;       // 0 median, 1 unchanged, 2 nearest stand-in
+    int norm;           // 0 hit's aligned query residues, 1 shared residues
+    size_t perRegion;
+    float exponent;
+};
+
+// --standin-rescore: multiplies each hit's score by its TM-score (or lDDT) to stand-in structures: the best hits
+// (E-value < --standin-max-evalue) of the query region sharing most residues with the hit, one region per stretch of
+// the query not yet covered (--standin-new-region), up to --standin-per-region stand-ins each (mean score).
+// Returns false if there is no stand-in.
+static bool rescoreByStandin(std::vector<Matcher::result_t> &hits, unsigned int queryKey, bool skipIdentity,
+                             IndexReader *tcadbr, unsigned int thread_idx, TMaligner &tmaligner, LDDTCalculator *lddtcalculator,
+                             const StandinSettings &set, Coordinate16 &tcoords) {
+    const size_t n = hits.size();
+    if (n == 0) {
+        return false;
+    }
+    const int qLen = hits[0].qLen;
+    std::vector<std::vector<int>> qPos(n), tPos(n);
+    for (size_t i = 0; i < n; i++) {
+        int q = hits[i].qStartPos, t = hits[i].dbStartPos;
+        for (char op : hits[i].backtrace) {
+            if (op == 'M') {
+                qPos[i].push_back(q++); tPos[i].push_back(t++);
+            } else if (op == 'I') {
+                q++;
+            } else {
+                t++;
+            }
+        }
+    }
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; i++) {
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return Matcher::compareHits(hits[a], hits[b]); });
+
+    std::vector<size_t> standin;
+    std::vector<size_t> standinRegion;
+    std::vector<std::vector<int>> standinMap;
+    std::vector<std::vector<char>> regionCov;
+    std::vector<size_t> regionSize;
+    std::vector<char> covered(qLen, 0);
+    for (size_t i : order) {
+        if (hits[i].eval >= set.maxEvalue) {
+            break;
+        }
+        if ((skipIdentity && hits[i].dbKey == queryKey) || qPos[i].empty()) {
+            continue;
+        }
+        size_t cov = 0;
+        for (int q : qPos[i]) {
+            cov += covered[q];
+        }
+        size_t region;
+        if (cov < set.newRegion * qPos[i].size()) {
+            region = regionCov.size();
+            regionCov.emplace_back(qLen, 0);
+            regionSize.push_back(0);
+        } else {
+            if (set.perRegion < 2) {
+                continue;
+            }
+            size_t bestOverlap = 0;
+            region = SIZE_MAX;
+            for (size_t r = 0; r < regionCov.size(); r++) {
+                size_t overlap = 0;
+                for (int q : qPos[i]) {
+                    overlap += regionCov[r][q];
+                }
+                if (overlap > bestOverlap) {
+                    bestOverlap = overlap; region = r;
+                }
+            }
+            if (region == SIZE_MAX || regionSize[region] >= set.perRegion) {
+                continue;
+            }
+        }
+        std::vector<int> map(qLen, -1);
+        for (size_t k = 0; k < qPos[i].size(); k++) {
+            map[qPos[i][k]] = tPos[i][k];
+            covered[qPos[i][k]] = 1;
+            regionCov[region][qPos[i][k]] = 1;
+        }
+        standin.push_back(i);
+        standinRegion.push_back(region);
+        standinMap.push_back(std::move(map));
+        regionSize[region]++;
+    }
+    if (standin.empty()) {
+        return false;
+    }
+
+    const size_t S = standin.size();
+    std::vector<size_t> shared(n * S, 0);
+    std::vector<size_t> region(n, SIZE_MAX);
+    std::vector<size_t> nearest(n, SIZE_MAX);
+    for (size_t i = 0; i < n; i++) {
+        size_t most = 0;
+        for (size_t s = 0; s < S; s++) {
+            size_t cnt = 0;
+            for (int q : qPos[i]) {
+                cnt += (standinMap[s][q] >= 0);
+            }
+            shared[i * S + s] = cnt;
+            if (cnt > most) {
+                most = cnt; region[i] = standinRegion[s]; nearest[i] = s;
+            }
+        }
+    }
+
+    std::vector<double> sum(n, 0.0);
+    std::vector<int> cnt(n, 0);
+    std::vector<float> sx, sy, sz;
+    std::string bt;
+    for (size_t s = 0; s < S; s++) {
+        bool initialised = false;
+        const Matcher::result_t &sr = hits[standin[s]];
+        for (size_t i = 0; i < n; i++) {
+            if (region[i] != standinRegion[s]) {
+                continue;
+            }
+            if (i == standin[s]) {
+                sum[i] += 1.0; cnt[i]++;
+                continue;
+            }
+            const size_t sh = shared[i * S + s];
+            const bool useNearest = (set.fallback == 2 && nearest[i] == s && sh >= 3);
+            if (sh < set.minShared && useNearest == false) {
+                continue;
+            }
+            if (initialised == false) {
+                size_t sId = tcadbr->sequenceReader->getId(sr.dbKey);
+                float *sCa = tcoords.read(tcadbr->sequenceReader->getData(sId, thread_idx), sr.dbLen, tcadbr->sequenceReader->getEntryLen(sId));
+                sx.assign(sCa, sCa + sr.dbLen); sy.assign(sCa + sr.dbLen, sCa + 2 * sr.dbLen); sz.assign(sCa + 2 * sr.dbLen, sCa + 3 * sr.dbLen);
+                tmaligner.initQuery(sx.data(), sy.data(), sz.data(), NULL, sr.dbLen);
+                if (set.score != 0) {
+                    lddtcalculator->initQuery(sr.dbLen, sx.data(), sy.data(), sz.data());
+                }
+                initialised = true;
+            }
+            bt.clear();
+            int firstS = -1, firstH = -1, prevS = -1, prevH = -1;
+            for (size_t k = 0; k < qPos[i].size(); k++) {
+                int sp = standinMap[s][qPos[i][k]];
+                if (sp < 0) {
+                    continue;
+                }
+                int hp = tPos[i][k];
+                if (firstS < 0) {
+                    firstS = sp; firstH = hp;
+                } else {
+                    bt.append(sp - prevS - 1, 'I');
+                    bt.append(hp - prevH - 1, 'D');
+                }
+                bt.push_back('M');
+                prevS = sp; prevH = hp;
+            }
+            const Matcher::result_t &hr = hits[i];
+            size_t hId = tcadbr->sequenceReader->getId(hr.dbKey);
+            float *hCa = tcoords.read(tcadbr->sequenceReader->getData(hId, thread_idx), hr.dbLen, tcadbr->sequenceReader->getEntryLen(hId));
+            const int normLen = (set.norm == 0) ? (int) qPos[i].size() : (int) sh;
+            double tmv = 0.0, lddtv = 0.0;
+            if (set.score != 1) {
+                tmv = tmaligner.computeTMscore(hCa, hCa + hr.dbLen, hCa + 2 * hr.dbLen, hr.dbLen, firstS, firstH, bt, normLen).tmscore;
+            }
+            if (set.score != 0) {
+                lddtv = lddtcalculator->computeLDDTScore(hr.dbLen, firstS, firstH, bt, hCa, hCa + hr.dbLen, hCa + 2 * hr.dbLen).avgLddtScore
+                        * sh / normLen;
+            }
+            sum[i] += (set.score == 0) ? tmv : (set.score == 1) ? lddtv : sqrt(tmv * lddtv);
+            cnt[i]++;
+        }
+    }
+
+    std::vector<double> value(n, -1.0);
+    std::vector<double> computed;
+    for (size_t i = 0; i < n; i++) {
+        if (cnt[i] > 0) {
+            value[i] = sum[i] / cnt[i];
+            computed.push_back(value[i]);
+        }
+    }
+    double median = 0.0;
+    if (computed.empty() == false) {
+        std::nth_element(computed.begin(), computed.begin() + computed.size() / 2, computed.end());
+        median = computed[computed.size() / 2];
+    }
+    for (size_t i = 0; i < n; i++) {
+        double v = value[i];
+        if (v < 0) {
+            v = (set.fallback == 1) ? 1.0 : median;
+        }
+        hits[i].score = hits[i].score * ((set.exponent == 1.0f) ? v : pow(v, set.exponent));
+    }
+    return true;
+}
+
 static void structureAlignDefault(LocalParameters & par) {
     par.compBiasCorrectionScale = 0.5;
     par.alignmentType = LocalParameters::ALIGNMENT_TYPE_3DI_AA;
@@ -58,7 +243,6 @@ static void structureAlignDefault(LocalParameters & par) {
 
 int alignStructure(StructureSmithWaterman & structureSmithWaterman,
                    StructureSmithWaterman & reverseStructureSmithWaterman,
-                   Sequence & qSeq3Di,
                    Sequence & tSeqAA, Sequence & tSeq3Di,
                    Sequence * tSeq12St,
                    unsigned int querySeqLen, unsigned int targetSeqLen,
@@ -70,29 +254,12 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
     float seqId = 0.0;
     backtrace.clear();
     const unsigned char *db12StSeq = (tSeq12St != NULL) ? tSeq12St->numSequence : NULL;
-    if (structureSmithWaterman.isProfileSearch() && db12StSeq != NULL) {
-        TRACE_STRUCTURE("[trace] alignStructure enter qLen=%u tLen=%u db12First=%d aaFirst=%d diFirst=%d\n",
-                        querySeqLen, targetSeqLen,
-                        static_cast<int>(db12StSeq[0]),
-                        targetSeqLen > 0 ? static_cast<int>(tSeqAA.numSequence[0]) : -1,
-                        targetSeqLen > 0 ? static_cast<int>(tSeq3Di.numSequence[0]) : -1);
-    }
     // align only score and end pos
     StructureSmithWaterman::s_align align = structureSmithWaterman.alignScoreEndPos<StructureSmithWaterman::PROFILE>(tSeqAA.numSequence, tSeq3Di.numSequence, targetSeqLen, par.gapOpen.values.aminoacid(),
                                                                                     par.gapExtend.values.aminoacid(), querySeqLen / 2, db12StSeq);
-    if (structureSmithWaterman.isProfileSearch() && db12StSeq != NULL) {
-        TRACE_STRUCTURE("[trace] alignScoreEndPos done score=%u qEnd=%d tEnd=%d\n",
-                        align.score1, align.qEndPos1, align.dbEndPos1);
-    }
     bool hasLowerCoverage = !(Util::hasCoverage(par.covThr, par.covMode, align.qCov, align.tCov));
     if(hasLowerCoverage){
         return -1;
-    }
-    std::pair<double, double> muLambda = queryMuLambda;
-    if (evaluer.usesWindowedModel()) {
-        muLambda = evaluer.predictMuLambda(qSeq3Di, align.qEndPos1 + 1,
-                                           tSeq3Di, align.dbEndPos1 + 1,
-                                           align.score1);
     }
     // we can already stop if this e-value isn't good enough, it wont be any better in the next step
     align.evalue = evaluer.computeEvalueCorr(align.score1, queryMuLambda.first, queryMuLambda.second, querySeqLen, targetSeqLen, targetMuLambda);
@@ -135,10 +302,6 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
     }
 
     if (blockAlignFailed || structureSmithWaterman.isProfileSearch()) {
-        if (structureSmithWaterman.isProfileSearch() && db12StSeq != NULL) {
-            TRACE_STRUCTURE("[trace] before alignStartPosBacktrace score=%d qEnd=%d tEnd=%d\n",
-                            score, align.qEndPos1, align.dbEndPos1);
-        }
         align = structureSmithWaterman.alignStartPosBacktrace<StructureSmithWaterman::PROFILE>(tSeqAA.numSequence,
                                                                                                tSeq3Di.numSequence,
                                                                                                targetSeqLen,
@@ -149,11 +312,6 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
                                                                                                par.covMode, par.covThr,
                                                                                                querySeqLen / 2,
                                                                                                db12StSeq);
-        if (structureSmithWaterman.isProfileSearch() && db12StSeq != NULL) {
-            TRACE_STRUCTURE("[trace] after alignStartPosBacktrace score=%u qStart=%d qEnd=%d tStart=%d tEnd=%d bt=%zu\n",
-                            align.score1, align.qStartPos1, align.qEndPos1,
-                            align.dbStartPos1, align.dbEndPos1, backtrace.size());
-        }
     }
 
     unsigned int alnLength = Matcher::computeAlnLength(align.qStartPos1, align.qEndPos1, align.dbStartPos1, align.dbEndPos1);
@@ -170,7 +328,6 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
 
 int computeAlternativeAlignment(StructureSmithWaterman & structureSmithWaterman,
                                 StructureSmithWaterman & reverseStructureSmithWaterman,
-                                Sequence & qSeq3Di,
                                 Sequence & tSeqAA, Sequence & tSeq3Di,
                                 Sequence * tSeq12St,
                                 unsigned int querySeqLen, unsigned int targetSeqLen,
@@ -188,7 +345,6 @@ int computeAlternativeAlignment(StructureSmithWaterman & structureSmithWaterman,
         }
     }
     if (alignStructure(structureSmithWaterman, reverseStructureSmithWaterman,
-                       qSeq3Di,
                        tSeqAA, tSeq3Di, tSeq12St, querySeqLen, targetSeqLen,
                        evaluer, queryMuLambda, targetMuLambda, altRes, backtrace, par, useReverseScore) == -1) {
         return -1;
@@ -281,6 +437,19 @@ int structurealign(int argc, const char **argv, const Command& command) {
         }
     }
 
+    bool useStandin = false;
+    if (par.standinRescore == 2 || (par.standinRescore == 1 && db1CaExist == false)) {
+        if (db2CaExist == false || par.alignmentMode == 1 || par.alignmentMode == 2) {
+            // mode 1, the default, stays off quietly when it can't be used
+            if (par.standinRescore == 2) {
+                Debug(Debug::WARNING) << "--standin-rescore needs the target C-alpha database and --alignment-mode 0 or 3; disabled\n";
+            }
+        } else {
+            useStandin = true;
+            par.sortByStructureBits = false;
+        }
+    }
+
     DBReader<unsigned int> resultReader(par.db3.c_str(), par.db3Index.c_str(), par.threads, DBReader<unsigned int>::USE_DATA|DBReader<unsigned int>::USE_INDEX);
     resultReader.open(DBReader<unsigned int>::LINEAR_ACCCESS);
 
@@ -332,6 +501,15 @@ int structurealign(int argc, const char **argv, const Command& command) {
                     alignmentIsExtended ? "_seq_ca" : "_ca"
             );
         }
+    }
+
+    if (useStandin && tcadbr == NULL) {
+        tcadbr = new IndexReader(par.db2, par.threads,
+                                 alignmentIsExtended ? IndexReader::makeUserDatabaseType(LocalParameters::INDEX_DB_CA_KEY_DB2) :
+                                                       IndexReader::makeUserDatabaseType(LocalParameters::INDEX_DB_CA_KEY_DB1),
+                                 touch ? (IndexReader::PRELOAD_INDEX | IndexReader::PRELOAD_DATA) : 0,
+                                 DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA,
+                                 alignmentIsExtended ? "_seq_ca" : "_ca");
     }
 
     SubstitutionMatrix subMat3Di(par.scoringMatrixFile.values.aminoacid().c_str(), 2.1, par.scoreBias);
@@ -400,16 +578,20 @@ int structurealign(int argc, const char **argv, const Command& command) {
                                 par.evalue12StProfileComp != 0,
                                 subMat12St);
         std::vector<Matcher::result_t> alignmentResult;
+        const StandinSettings standinSettings = {par.standinScore, par.standinMaxEvalue, par.standinNewRegion,
+                                                 (size_t) par.standinMinShared, par.standinFallback, par.standinNorm,
+                                                 (size_t) par.standinPerRegion, par.standinExponent};
         StructureSmithWaterman structureSmithWaterman(par.maxSeqLen, subMat3Di.alphabetSize, par.compBiasCorrection, par.compBiasCorrectionScale, &subMatAA, &subMat3Di);
         StructureSmithWaterman reverseStructureSmithWaterman(par.maxSeqLen, subMat3Di.alphabetSize, par.compBiasCorrection, par.compBiasCorrectionScale, &subMatAA, &subMat3Di);
         TMaligner *tmaligner = NULL;
-        if(needTMaligner) {
+        if(needTMaligner || useStandin) {
             tmaligner = new TMaligner(
                     std::max(q3DiDbr->sequenceReader->getMaxSeqLen() + 1, t3DiDbr.sequenceReader->getMaxSeqLen() + 1), false, true, par.exactTMscore);
         }
         LDDTCalculator *lddtcalculator = NULL;
-        if(needLDDT) {
-            lddtcalculator = new LDDTCalculator(q3DiDbr->sequenceReader->getMaxSeqLen() + 1,  t3DiDbr.sequenceReader->getMaxSeqLen() + 1);
+        if(needLDDT || (useStandin && par.standinScore != 0)) {
+            const unsigned int maxLen = std::max(q3DiDbr->sequenceReader->getMaxSeqLen(), t3DiDbr.sequenceReader->getMaxSeqLen()) + 1;
+            lddtcalculator = new LDDTCalculator(useStandin ? maxLen : q3DiDbr->sequenceReader->getMaxSeqLen() + 1,  t3DiDbr.sequenceReader->getMaxSeqLen() + 1);
         }
         Sequence qSeqAA(par.maxSeqLen, qAADbr->getDbtype(), (const BaseMatrix *) &subMatAA, 0, false, par.compBiasCorrection);
         Sequence qSeq3Di(par.maxSeqLen, query3Di12St ? Parameters::DBTYPE_AMINO_ACIDS : q3DiDbr->getDbtype(), (const BaseMatrix *) &subMat3Di, 0, false, par.compBiasCorrection);
@@ -423,8 +605,6 @@ int structurealign(int argc, const char **argv, const Command& command) {
             && Parameters::isEqualDbtype(q12StDbr->getDbtype(), Parameters::DBTYPE_HMM_PROFILE);
         int8_t *tinySubMat12St = NULL;
         if (subMat12St) {
-            // Sequence profiles are stored in MMseqs' fixed 20-column AA layout,
-            // so profile-query 12-state scoring must use AA-slot indices as well.
             int stride = subMatAA.alphabetSize;
             tinySubMat12St = (int8_t*) mem_align(ALIGN_INT, stride * stride * sizeof(int8_t));
             memset(tinySubMat12St, 0, stride * stride * sizeof(int8_t));
@@ -594,7 +774,6 @@ int structurealign(int argc, const char **argv, const Command& command) {
                     }
                     Matcher::result_t res;
                     if(alignStructure(structureSmithWaterman, reverseStructureSmithWaterman,
-                                      qSeq3Di,
                                       tSeqAA, tSeq3Di, use12StScoring ? tSeq12St.get() : NULL,
                                       querySeqLen, targetSeqLen,
                                       evaluer, muLambda, targetMuLambdaPtr, res, backtrace, par, par.useReverseScore) == -1){
@@ -646,7 +825,6 @@ int structurealign(int argc, const char **argv, const Command& command) {
                         while(altAli && moreAltAli){
                             Matcher::result_t altRes;
                             if(computeAlternativeAlignment(structureSmithWaterman, reverseStructureSmithWaterman,
-                                                           qSeq3Di,
                                                            tSeqAA, tSeq3Di, use12StScoring ? tSeq12St.get() : NULL,
                                                            querySeqLen, targetSeqLen,
                                                            evaluer, muLambda, targetMuLambdaPtr, res, altRes,
@@ -667,14 +845,18 @@ int structurealign(int argc, const char **argv, const Command& command) {
             }
 
 
+            bool rescored = false;
+            if (useStandin) {
+                rescored = rescoreByStandin(alignmentResult, queryKey, sameDB || par.includeIdentity, tcadbr, thread_idx, *tmaligner,
+                                            lddtcalculator, standinSettings, tcoords);
+            }
             if (alignmentResult.size() > 1) {
-                if(par.sortByStructureBits) {
+                if(par.sortByStructureBits || rescored) {
                     SORT_SERIAL(alignmentResult.begin(), alignmentResult.end(), compareHitsByStructureBits);
                 } else {
                     SORT_SERIAL(alignmentResult.begin(), alignmentResult.end(), Matcher::compareHits);
                 }
             }
-            const bool addRawScoreColumns = par.useReverseScore && par.addBacktrace;
             for (size_t result = 0; result < alignmentResult.size(); result++) {
                 size_t len = Matcher::resultToBuffer(buffer, alignmentResult[result], par.addBacktrace);
                 resultBuffer.append(buffer, len);
@@ -683,10 +865,10 @@ int structurealign(int argc, const char **argv, const Command& command) {
             resultBuffer.clear();
             alignmentResult.clear();
         }
-        if(needTMaligner){
+        if(needTMaligner || useStandin){
             delete tmaligner;
         }
-        if(needLDDT){
+        if(lddtcalculator != NULL){
             delete lddtcalculator;
         }
         free(tinySubMat12St);
@@ -699,10 +881,10 @@ int structurealign(int argc, const char **argv, const Command& command) {
     dbw.close();
     resultReader.close();
 
-    if(needCalpha){
-        if (sameDB == false) {
-            delete tcadbr;
-        }
+    if (tcadbr != NULL && tcadbr != qcadbr) {
+        delete tcadbr;
+    }
+    if (qcadbr != NULL) {
         delete qcadbr;
     }
 
