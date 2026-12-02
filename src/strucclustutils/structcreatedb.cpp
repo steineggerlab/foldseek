@@ -548,6 +548,10 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             Debug(Debug::ERROR) << "--modernprost-model and --prostt5-model are mutually exclusive\n";
             return EXIT_FAILURE;
         }
+        // a directory from "foldseek databases ModernProst" holds the model file
+        if (FileUtil::directoryExists(par.modernprostModel.c_str())) {
+            par.modernprostModel += "/modernprost-f16.gguf";
+        }
         if (FileUtil::fileExists(par.modernprostModel.c_str()) == false) {
             Debug(Debug::ERROR) << "Could not find ModernProst model " << par.modernprostModel << "\n";
             return EXIT_FAILURE;
