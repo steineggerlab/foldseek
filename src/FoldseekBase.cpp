@@ -3,7 +3,12 @@
 #include "CommandDeclarations.h"
 #include "LocalCommandDeclarations.h"
 #include "LocalParameters.h"
+#include "Sequence.h"
+#include "structureto12st.h"
 #include "structdatabases.sh.h"
+
+static unsigned char remap3Di[256];
+static unsigned char remapAux[256];
 
 LocalParameters& localPar = LocalParameters::getLocalInstance();
 void updateValdiation() {
@@ -11,6 +16,25 @@ void updateValdiation() {
     DbValidator::allDb.push_back(LocalParameters::DBTYPE_TMSCORE);
     DbValidator::allDbAndFlat.push_back(LocalParameters::DBTYPE_CA_ALPHA);
     DbValidator::allDbAndFlat.push_back(LocalParameters::DBTYPE_TMSCORE);
+
+    // Register 3Di+12St sequence splitter for prefilter dual scoring
+    for (int i = 0; i < 256; i++) {
+        remap3Di[i]  = static_cast<unsigned char>(i / Alphabet12St::STATE_CNT);
+        remapAux[i] = static_cast<unsigned char>(i % Alphabet12St::STATE_CNT);
+    }
+    // Find the embedded 12st matrix data (already registered by LocalParameters)
+    const unsigned char *auxMatData = NULL;
+    unsigned int auxMatDataLen = 0;
+    for (size_t i = 0; i < localPar.substitutionMatrices.size(); i++) {
+        if (localPar.substitutionMatrices[i].name == "12st.out") {
+            auxMatData = localPar.substitutionMatrices[i].subMatData;
+            auxMatDataLen = localPar.substitutionMatrices[i].subMatDataLen;
+            break;
+        }
+    }
+    Sequence::registerAuxSplit(Parameters::DBTYPE_EXTENDED_AUX_SEQ,
+                               remap3Di, remapAux, auxMatData, auxMatDataLen,
+                               Alphabet12St::STATE_CNT);
 }
 void (*validatorUpdate)(void) = updateValdiation;
 
@@ -301,6 +325,14 @@ std::vector<Command> foldseekCommands = {
                 "<i:sequenceDB> <tmpDir>",
                 CITATION_SERVER | CITATION_FOLDSEEK,{{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },
                                            {"tmpDir", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::directory }}},
+        {"add12st",              add12st,       &localPar.add12st,             COMMAND_DATABASE_CREATION,
+                "Update database to the current Foldseek format",
+                "Moves db_ss to db_ss_old and creates a new db_ss with combined 3Di and 12-state alphabet.\n"
+                "Reconstructs backbone from CA coordinates using PULCHRA to predict 12-state sequences.\n"
+                "foldseek add12st db\n\n",
+                "Michel van Kempen",
+                "<i:structureDB>",
+                CITATION_FOLDSEEK, {{"structureDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb }}},
         {"createclusearchdb", createclusearchdb,   &localPar.createclusearchdb,      COMMAND_DATABASE_CREATION,
                 "Build a searchable cluster database allowing for faster searches",
                 "# cluster database and build a searchable db\n"

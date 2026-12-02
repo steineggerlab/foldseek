@@ -32,7 +32,26 @@ SOFTWARE.
 #include "UngappedAlignment.h"
 #include "../strucclustutils/EvalueNeuralNet.h"
 #include "block_aligner.h"
+#include <cstdlib>
 #include <iostream>
+
+namespace {
+bool structureTraceEnabled() {
+    static const bool enabled = []() {
+        const char *value = std::getenv("FOLDSEEK_TRACE_PROFILE12");
+        return value != NULL && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+}
+
+#define TRACE_STRUCTURE(...) \
+    do { \
+        if (structureTraceEnabled()) { \
+            std::fprintf(stderr, __VA_ARGS__); \
+            std::fflush(stderr); \
+        } \
+    } while (0)
 
 StructureSmithWaterman::StructureSmithWaterman(size_t maxSequenceLength, int aaSize,
                                                bool aaBiasCorrection, float aaBiasCorrectionScale,
@@ -62,6 +81,12 @@ StructureSmithWaterman::StructureSmithWaterman(size_t maxSequenceLength, int aaS
     profile->profile_3di_rev_byte = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
     profile->profile_3di_rev_word = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
     profile->profile_3di_rev_int  = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_byte = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_word = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_int  = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_rev_byte = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_rev_word = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
+    profile->profile_12st_rev_int  = (simd_int*)mem_align(ALIGN_INT, aaSize * segSize * sizeof(simd_int));
     // gap penalties
 #ifdef GAP_POS_SCORING
     profile->profile_gDelOpen_byte = (simd_int*)mem_align(ALIGN_INT, segSize * sizeof(simd_int));
@@ -93,26 +118,38 @@ StructureSmithWaterman::StructureSmithWaterman(size_t maxSequenceLength, int aaS
     profile->query_aa_sequence     = new int8_t[maxSequenceLength];
     profile->query_3di_rev_sequence = new int8_t[maxSequenceLength];
     profile->query_3di_sequence     = new int8_t[maxSequenceLength];
+    profile->query_12st_rev_sequence = new int8_t[maxSequenceLength];
+    profile->query_12st_sequence     = new int8_t[maxSequenceLength];
     profile->composition_bias_aa   = new int8_t[maxSequenceLength];
     profile->composition_bias_ss   = new int8_t[maxSequenceLength];
     profile->composition_bias_aa_rev   = new int8_t[maxSequenceLength];
     profile->composition_bias_ss_rev   = new int8_t[maxSequenceLength];
+    profile->composition_bias_12st     = new int8_t[maxSequenceLength];
+    profile->composition_bias_12st_rev = new int8_t[maxSequenceLength];
     profile->profile_aa_word_linear = new short*[aaSize];
     profile_aa_word_linear_data = new short[aaSize*maxSequenceLength];
     profile->profile_3di_word_linear = new short*[aaSize];
     profile_3di_word_linear_data = new short[aaSize*maxSequenceLength];
+    profile->profile_12st_word_linear = new short*[aaSize];
+    profile_12st_word_linear_data = new short[aaSize*maxSequenceLength];
     profile->profile_aa_int_linear = new int32_t*[aaSize];
     profile_aa_int_linear_data = new int32_t[aaSize*maxSequenceLength];
     profile->profile_3di_int_linear = new int32_t*[aaSize];
     profile_3di_int_linear_data = new int32_t[aaSize*maxSequenceLength];
+    profile->profile_12st_int_linear = new int32_t*[aaSize];
+    profile_12st_int_linear_data = new int32_t[aaSize*maxSequenceLength];
     profile->mat_rev            = new int8_t[std::max(maxSequenceLength, (size_t)aaSize) * aaSize * 2];
     // this is the same alphabet size for both, please change this todo
     profile->mat_aa                = new int8_t[std::max(maxSequenceLength, (size_t)aaSize) * aaSize * 2];
     profile->mat_3di                = new int8_t[std::max(maxSequenceLength, (size_t)aaSize) * aaSize * 2];
-    profile->rev_alignment_aa_profile = new int8_t[maxSequenceLength * Sequence::PROFILE_AA_SIZE];
-    profile->rev_alignment_3di_profile = new int8_t[maxSequenceLength * Sequence::PROFILE_AA_SIZE];
-    profile->alignment_aa_profile = new int8_t[maxSequenceLength * Sequence::PROFILE_AA_SIZE];
-    profile->alignment_3di_profile = new int8_t[maxSequenceLength * Sequence::PROFILE_AA_SIZE];
+    profile->mat_12st               = new int8_t[std::max(maxSequenceLength, (size_t)aaSize) * aaSize * 2];
+    profile->has12St = false;
+    profile->rev_alignment_aa_profile = new int8_t[maxSequenceLength * aaSize];
+    profile->rev_alignment_3di_profile = new int8_t[maxSequenceLength * aaSize];
+    profile->rev_alignment_12st_profile = new int8_t[maxSequenceLength * aaSize];
+    profile->alignment_aa_profile = new int8_t[maxSequenceLength * aaSize];
+    profile->alignment_3di_profile = new int8_t[maxSequenceLength * aaSize];
+    profile->alignment_12st_profile = new int8_t[maxSequenceLength * aaSize];
     tmp_composition_bias   = new float[maxSequenceLength];
     /* array to record the largest score of each reference position */
     maxColumn = new uint8_t[maxSequenceLength*sizeof(uint32_t)];
@@ -121,11 +158,15 @@ StructureSmithWaterman::StructureSmithWaterman(size_t maxSequenceLength, int aaS
     memset(profile->query_aa_rev_sequence, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->query_3di_sequence, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->query_3di_rev_sequence, 0, maxSequenceLength * sizeof(int8_t));
+    memset(profile->query_12st_sequence, 0, maxSequenceLength * sizeof(int8_t));
+    memset(profile->query_12st_rev_sequence, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->mat_rev, 0, maxSequenceLength * aaSize);
     memset(profile->composition_bias_aa, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->composition_bias_ss, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->composition_bias_aa_rev, 0, maxSequenceLength * sizeof(int8_t));
     memset(profile->composition_bias_ss_rev, 0, maxSequenceLength * sizeof(int8_t));
+    memset(profile->composition_bias_12st, 0, maxSequenceLength * sizeof(int8_t));
+    memset(profile->composition_bias_12st_rev, 0, maxSequenceLength * sizeof(int8_t));
     block = block_new_aa_trace_xdrop(maxSequenceLength, maxSequenceLength, 4096);
 }
 
@@ -146,6 +187,12 @@ StructureSmithWaterman::~StructureSmithWaterman(){
     free(profile->profile_3di_rev_byte);
     free(profile->profile_3di_rev_word);
     free(profile->profile_3di_rev_int);
+    free(profile->profile_12st_byte);
+    free(profile->profile_12st_word);
+    free(profile->profile_12st_int);
+    free(profile->profile_12st_rev_byte);
+    free(profile->profile_12st_rev_word);
+    free(profile->profile_12st_rev_int);
 #ifdef GAP_POS_SCORING
     free(profile->profile_gDelOpen_byte);
     free(profile->profile_gDelOpen_word);
@@ -175,25 +222,36 @@ StructureSmithWaterman::~StructureSmithWaterman(){
     delete [] profile->query_aa_sequence;
     delete [] profile->query_3di_rev_sequence;
     delete [] profile->query_3di_sequence;
+    delete [] profile->query_12st_rev_sequence;
+    delete [] profile->query_12st_sequence;
     delete [] profile->composition_bias_aa;
     delete [] profile->composition_bias_ss;
     delete [] profile->composition_bias_aa_rev;
     delete [] profile->composition_bias_ss_rev;
+    delete [] profile->composition_bias_12st;
+    delete [] profile->composition_bias_12st_rev;
     delete [] profile->profile_aa_word_linear;
     delete [] profile_aa_word_linear_data;
     delete [] profile->profile_3di_word_linear;
     delete [] profile_3di_word_linear_data;
+    delete [] profile->profile_12st_word_linear;
+    delete [] profile_12st_word_linear_data;
     delete [] profile->profile_aa_int_linear;
     delete [] profile_aa_int_linear_data;
     delete [] profile->profile_3di_int_linear;
     delete [] profile_3di_int_linear_data;
+    delete [] profile->profile_12st_int_linear;
+    delete [] profile_12st_int_linear_data;
     delete [] profile->mat_rev;
     delete [] profile->mat_aa;
     delete [] profile->mat_3di;
+    delete [] profile->mat_12st;
     delete [] profile->rev_alignment_aa_profile;
     delete [] profile->rev_alignment_3di_profile;
+    delete [] profile->rev_alignment_12st_profile;
     delete [] profile->alignment_aa_profile;
     delete [] profile->alignment_3di_profile;
+    delete [] profile->alignment_12st_profile;
     delete [] tmp_composition_bias;
     delete [] maxColumn;
     delete profile;
@@ -267,7 +325,8 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos (
         int32_t db_length,
         const uint8_t gap_open,
         const uint8_t gap_extend,
-        const int32_t maskLen) {
+        const int32_t maskLen,
+        const unsigned char *db_12st_sequence) {
     int32_t query_length = profile->query_length;
     s_align r;
     r.word = 1;
@@ -292,14 +351,34 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos (
 //    }
 //    if (bests.first.score == 255) {
         if(profile->isProfile) {
-            bests = sw_sse2_word<profile_type>(db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
+            if (profile->has12St) {
+                bests = sw_sse2_word<profile_type, true>(db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
+                                              gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                                              profile->profile_gDelOpen_word, profile->profile_gDelClose_word, profile->profile_gIns_word,
+#endif
+                                              profile->profile_aa_word,
+                                              profile->profile_3di_word, USHRT_MAX, maskLen,
+                                              db_12st_sequence, profile->profile_12st_word);
+            } else {
+                bests = sw_sse2_word<profile_type>(db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
                                               gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
                                               profile->profile_gDelOpen_word, profile->profile_gDelClose_word, profile->profile_gIns_word,
 #endif
                                               profile->profile_aa_word,
                                               profile->profile_3di_word, USHRT_MAX, maskLen);
+            }
 
+        } else if (profile->has12St) {
+            bests = sw_sse2_word<SUBSTITUTIONMATRIX, true>(db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
+                                                     gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                                                     NULL, NULL, NULL,
+#endif
+                                                     profile->profile_aa_word,
+                                                     profile->profile_3di_word, USHRT_MAX, maskLen,
+                                                     db_12st_sequence, profile->profile_12st_word);
         } else {
             bests = sw_sse2_word<SUBSTITUTIONMATRIX>(db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
                                                      gap_open, gap_extend,
@@ -313,7 +392,19 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos (
         if (bests.first.score == INT16_MAX) {
             r.word = 2;
             if(profile->isProfile) {
-                bests = sw_sse2_int<profile_type>(
+                if (profile->has12St) {
+                    bests = sw_sse2_int<profile_type, true>(
+                    db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
+                    gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                    profile->profile_gDelOpen_int, profile->profile_gDelClose_int, profile->profile_gIns_int,
+#endif
+                    profile->profile_aa_int,
+                    profile->profile_3di_int, UINT32_MAX, maskLen,
+                    db_12st_sequence, profile->profile_12st_int
+                );
+                } else {
+                    bests = sw_sse2_int<profile_type>(
                     db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
                     gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
@@ -321,6 +412,18 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos (
 #endif
                     profile->profile_aa_int,
                     profile->profile_3di_int, UINT32_MAX, maskLen
+                );
+                }
+            } else if (profile->has12St) {
+                bests = sw_sse2_int<SUBSTITUTIONMATRIX, true>(
+                    db_aa_sequence, db_3di_sequence, 0, db_length, query_length,
+                    gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                    NULL, NULL, NULL,
+#endif
+                    profile->profile_aa_int,
+                    profile->profile_3di_int, UINT32_MAX, maskLen,
+                    db_12st_sequence, profile->profile_12st_int
                 );
             } else {
                 bests = sw_sse2_int<SUBSTITUTIONMATRIX>(
@@ -362,9 +465,9 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos (
 }
 
 template
-StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos<StructureSmithWaterman::PROFILE>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t);
+StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos<StructureSmithWaterman::PROFILE>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t, const unsigned char*);
 template
-StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos<StructureSmithWaterman::PROFILE_HMM>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t);
+StructureSmithWaterman::s_align StructureSmithWaterman::alignScoreEndPos<StructureSmithWaterman::PROFILE_HMM>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const int32_t, const unsigned char*);
 
 StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBlock(
         const unsigned char *db_aa_sequence,
@@ -373,7 +476,8 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
         const uint8_t gap_open,
         const uint8_t gap_extend,
         std::string & backtrace,
-        StructureSmithWaterman::s_align r) {
+        StructureSmithWaterman::s_align r,
+        const unsigned char *db_12st_sequence) {
 #define MAX_SIZE 4096 //TODO
     size_t query_len = profile->query_length;
     size_t target_len = db_length;
@@ -381,15 +485,24 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
     gaps.open   = -gap_open;
     gaps.extend = -gap_extend;
     int32_t target_score = r.score1;
+    bool use12St = profile->has12St && db_12st_sequence != NULL;
 
     // note: instead of query_len or target_len, it is possible to use query_aa really large length
     // and reuse data structures to avoid allocations
     PaddedBytes* query_aa = block_new_padded_aa(query_len, MAX_SIZE);
     PaddedBytes* query_3di = block_new_padded_aa(query_len, MAX_SIZE);
+    PaddedBytes* query_12st = NULL;
     PosBias* query_bias = block_new_pos_bias(query_len, MAX_SIZE);
     PaddedBytes* target_aa = block_new_padded_aa(target_len, MAX_SIZE);
     PaddedBytes* target_3di = block_new_padded_aa(target_len, MAX_SIZE);
+    PaddedBytes* target_12st = NULL;
     PosBias* target_bias = block_new_pos_bias(target_len, MAX_SIZE);
+    AAMatrix* matrix_12st = NULL;
+
+    if (use12St) {
+        query_12st = block_new_padded_aa(query_len, MAX_SIZE);
+        target_12st = block_new_padded_aa(target_len, MAX_SIZE);
+    }
 
     int32_t queryStartPos = query_len - (r.qEndPos1 + 1);
     int32_t queryAlnLen = r.qEndPos1 + 1;
@@ -402,11 +515,18 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
         query_3di_sequence_str.push_back(subMat3Di->num2aa[profile->query_3di_rev_sequence[queryStartPos + i]]);
         query_bias_arr[i] =  profile->composition_bias_aa_rev[queryStartPos + i] +
                              profile->composition_bias_ss_rev[queryStartPos + i];
+        if (use12St) {
+            query_bias_arr[i] += profile->composition_bias_12st_rev[queryStartPos + i];
+        }
     }
 
 
     block_set_bytes_padded_aa(query_aa,  (const uint8_t*) query_aa_sequence_str.data(), queryAlnLen, MAX_SIZE);
     block_set_bytes_padded_aa(query_3di, (const uint8_t*) query_3di_sequence_str.data(), queryAlnLen, MAX_SIZE);
+    if (use12St) {
+        block_set_bytes_padded_aa_numsequence(query_12st,
+            (const uint8_t*)(profile->query_12st_rev_sequence + queryStartPos), queryAlnLen, MAX_SIZE);
+    }
 
     block_set_pos_bias(query_bias, query_bias_arr, queryAlnLen);
 
@@ -414,12 +534,22 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
     std::string db_aa_sequence_str;
     std::string db_3di_sequence_str;
     // copy this db_aa_sequence,db_aa_sequence + r.dbEndPos1 + 1 in reverse order to db_aa_sequence_str and mappping to ascii using subMatAA->num2aa
+    uint8_t* db_12st_rev = NULL;
+    if (use12St) {
+        db_12st_rev = new uint8_t[targetAlnLen];
+    }
     for(int i = targetAlnLen - 1; i >= 0; i--){
         db_aa_sequence_str.push_back(subMatAA->num2aa[db_aa_sequence[i]]);
         db_3di_sequence_str.push_back(subMat3Di->num2aa[db_3di_sequence[i]]);
+        if (use12St) {
+            db_12st_rev[targetAlnLen - 1 - i] = db_12st_sequence[i];
+        }
     }
     block_set_bytes_padded_aa(target_aa, (const uint8_t*) db_aa_sequence_str.data(), targetAlnLen, MAX_SIZE);
     block_set_bytes_padded_aa(target_3di, (const uint8_t*)db_3di_sequence_str.data(), targetAlnLen, MAX_SIZE);
+    if (use12St) {
+        block_set_bytes_padded_aa_numsequence(target_12st, db_12st_rev, targetAlnLen, MAX_SIZE);
+    }
     int16_t * target_bias_arr = new int16_t[targetAlnLen];
     memset(target_bias_arr, 0, targetAlnLen * sizeof(int16_t));
     block_set_pos_bias(target_bias, target_bias_arr, targetAlnLen);
@@ -446,6 +576,16 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
 
     }
 
+    if (use12St) {
+        matrix_12st = block_new_simple_aamatrix(1, -1);
+        for (int i = 0; i < profile->alphabetSize; i++) {
+            for (int j = 0; j < profile->alphabetSize; j++) {
+                block_set_aamatrix_num(matrix_12st, i, j,
+                                       profile->mat_12st[i * profile->alphabetSize + j]);
+            }
+        }
+    }
+
     Cigar* cigar = block_new_cigar(queryAlnLen, targetAlnLen);
 
     AlignResult res;
@@ -462,8 +602,14 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
         range.max = MAX_SIZE;
         // estimated x-drop threshold
         int32_t x_drop = -(min_size * gaps.extend + gaps.open);
-        block_align_3di_aa_trace_xdrop(block, query_aa, query_3di, query_bias, target_aa, target_3di, target_bias,
-                                       matrix_aa, matrix_3di, gaps, range, x_drop);
+        if (use12St) {
+            block_align_3di_12st_aa_trace_xdrop(block, query_aa, query_3di, query_12st, query_bias,
+                                                target_aa, target_3di, target_12st, target_bias,
+                                                matrix_aa, matrix_3di, matrix_12st, gaps, range, x_drop);
+        } else {
+            block_align_3di_aa_trace_xdrop(block, query_aa, query_3di, query_bias, target_aa, target_3di, target_bias,
+                                           matrix_aa, matrix_3di, gaps, range, x_drop);
+        }
         res = block_res_aa_trace_xdrop(block);
         min_size *= 2;
     }
@@ -477,15 +623,6 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktraceBl
     }
 
     block_cigar_aa_trace_xdrop(block, res.query_idx, res.reference_idx, cigar);
-//    printf("query_aa: %s\nquery_3di: %s\ntarget_aa: %s\ntarget_3di: %s\nscore: %d\nidx: (%lu, %lu)\n",
-//           profile->query_aa_rev_sequence,
-//           profile->query_3di_rev_sequence,
-//           db_aa_sequence,
-//           db_3di_sequence,
-//           res.score,
-//           res.query_idx,
-//           res.reference_idx);
-
 
     cigar_len = block_len_cigar(cigar);
     // Note: 'M' signals either query_aa match or mismatch
@@ -531,8 +668,12 @@ cleanup:
     block_free_pos_bias(target_bias);
     block_free_aamatrix(matrix_3di);
     block_free_aamatrix(matrix_aa);
+    if (query_12st) block_free_padded_aa(query_12st);
+    if (target_12st) block_free_padded_aa(target_12st);
+    if (matrix_12st) block_free_aamatrix(matrix_12st);
     delete [] query_bias_arr;
     delete [] target_bias_arr;
+    delete [] db_12st_rev;
     return r;
 }
 
@@ -548,7 +689,8 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
         std::string & backtrace,
         StructureSmithWaterman::s_align r,
         const int covMode, const float covThr,
-        const int32_t maskLen) {
+        const int32_t maskLen,
+        const unsigned char *db_12st_sequence) {
     int32_t query_length = profile->query_length;
     int32_t queryOffset = query_length - r.qEndPos1 - 1;
     std::pair<alignment_end, alignment_end> bests_reverse;
@@ -576,20 +718,44 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                                                                             r.qEndPos1 + 1, profile->alphabetSize, profile->bias, queryOffset, 0);
             createQueryProfile<int8_t, VECSIZE_INT * 4, SUBSTITUTIONMATRIX>(profile->profile_3di_rev_byte, profile->query_3di_rev_sequence, profile->composition_bias_ss_rev, profile->mat_3di,
                                                                             r.qEndPos1 + 1, profile->alphabetSize, profile->bias, queryOffset, 0);
-            bests_reverse = sw_sse2_byte<SUBSTITUTIONMATRIX>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
-                                                             gap_open, gap_extend,
+            if (profile->has12St) {
+                createQueryProfile<int8_t, VECSIZE_INT * 4, SUBSTITUTIONMATRIX>(profile->profile_12st_rev_byte, profile->query_12st_rev_sequence, profile->composition_bias_12st_rev, profile->mat_12st,
+                                                                                r.qEndPos1 + 1, profile->alphabetSize, profile->bias, queryOffset, 0);
+            }
+            if (profile->has12St) {
+                bests_reverse = sw_sse2_byte<SUBSTITUTIONMATRIX, true>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                                                                 gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
-                                                             NULL, NULL, NULL,
+                                                                 NULL, NULL, NULL,
 #endif
-                                                             profile->profile_aa_rev_byte,profile->profile_3di_rev_byte,
-                                                             r.score1, profile->bias, maskLen);
+                                                                 profile->profile_aa_rev_byte,profile->profile_3di_rev_byte,
+                                                                 r.score1, profile->bias, maskLen,
+                                                                 db_12st_sequence, profile->profile_12st_rev_byte);
+            } else {
+                bests_reverse = sw_sse2_byte<SUBSTITUTIONMATRIX>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                                                                 gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                                                                 NULL, NULL, NULL,
+#endif
+                                                                 profile->profile_aa_rev_byte,profile->profile_3di_rev_byte,
+                                                                 r.score1, profile->bias, maskLen);
+            }
         }
     } else if (r.word == 1) {
         if (profile->isProfile) {
+            TRACE_STRUCTURE("[trace] backtrace word/profile queryOffset=%d qEnd=%d dbEnd=%d has12=%d\n",
+                            queryOffset, r.qEndPos1, r.dbEndPos1, profile->has12St ? 1 : 0);
             createQueryProfile<int16_t, VECSIZE_INT * 2, profile_type>(profile->profile_aa_rev_word,profile->query_aa_rev_sequence,NULL,profile->rev_alignment_aa_profile,
                                                                       r.qEndPos1 + 1, profile->alphabetSize, 0,queryOffset, profile->query_length);
             createQueryProfile<int16_t, VECSIZE_INT * 2, profile_type>(profile->profile_3di_rev_word,profile->query_3di_rev_sequence,NULL,profile->rev_alignment_3di_profile,
                                                                       r.qEndPos1 + 1, profile->alphabetSize, 0,queryOffset, profile->query_length);
+            if (profile->has12St) {
+                TRACE_STRUCTURE("[trace] before rev 12st query profile qLen=%d alphabet=%d\n",
+                                profile->query_length, profile->alphabetSize);
+                createQueryProfile<int16_t, VECSIZE_INT * 2, profile_type>(profile->profile_12st_rev_word, profile->query_12st_rev_sequence, NULL, profile->rev_alignment_12st_profile,
+                                                                          r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, profile->query_length);
+                TRACE_STRUCTURE("[trace] after rev 12st query profile\n");
+            }
 #ifdef GAP_POS_SCORING
             createGapProfile<int16_t, VECSIZE_INT * 2>(profile->profile_gDelOpen_rev_word,
                                                        profile->profile_gDelClose_rev_word,
@@ -597,25 +763,53 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                                                        profile->gDelClose_rev, profile->gIns_rev,
                                                        profile->query_length, queryOffset);
 #endif
-            bests_reverse = sw_sse2_word<profile_type>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+            if (profile->has12St) {
+                TRACE_STRUCTURE("[trace] before reverse sw word 12st\n");
+                bests_reverse = sw_sse2_word<profile_type, true>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                                                      gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                                                      profile->profile_gDelOpen_rev_word, profile->profile_gDelClose_rev_word, profile->profile_gIns_rev_word,
+#endif
+                                                      profile->profile_aa_rev_word, profile->profile_3di_rev_word,
+                                                      r.score1, maskLen, db_12st_sequence, profile->profile_12st_rev_word);
+                TRACE_STRUCTURE("[trace] after reverse sw word 12st score=%u ref=%d read=%d\n",
+                                bests_reverse.first.score, bests_reverse.first.ref, bests_reverse.first.read);
+            } else {
+                bests_reverse = sw_sse2_word<profile_type>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
                                                       gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
                                                       profile->profile_gDelOpen_rev_word, profile->profile_gDelClose_rev_word, profile->profile_gIns_rev_word,
 #endif
                                                       profile->profile_aa_rev_word, profile->profile_3di_rev_word,
                                                       r.score1, maskLen);
+            }
         }else{
             createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_aa_rev_word, profile->query_aa_rev_sequence, profile->composition_bias_aa_rev, profile->mat_aa,
                                                                              r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, 0);
             createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_3di_rev_word, profile->query_3di_rev_sequence, profile->composition_bias_ss_rev, profile->mat_3di,
                                                                              r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, 0);
-            bests_reverse = sw_sse2_word<SUBSTITUTIONMATRIX>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
-                                                             gap_open, gap_extend,
+            if (profile->has12St) {
+                createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_12st_rev_word, profile->query_12st_rev_sequence, profile->composition_bias_12st_rev, profile->mat_12st,
+                                                                                 r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, 0);
+            }
+            if (profile->has12St) {
+                bests_reverse = sw_sse2_word<SUBSTITUTIONMATRIX, true>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                                                                 gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
-                                                             NULL, NULL, NULL,
+                                                                 NULL, NULL, NULL,
 #endif
-                                                             profile->profile_aa_rev_word, profile->profile_3di_rev_word,
-                                                             r.score1, maskLen);
+                                                                 profile->profile_aa_rev_word, profile->profile_3di_rev_word,
+                                                                 r.score1, maskLen,
+                                                                 db_12st_sequence, profile->profile_12st_rev_word);
+            } else {
+                bests_reverse = sw_sse2_word<SUBSTITUTIONMATRIX>(db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                                                                 gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                                                                 NULL, NULL, NULL,
+#endif
+                                                                 profile->profile_aa_rev_word, profile->profile_3di_rev_word,
+                                                                 r.score1, maskLen);
+            }
         }
     } else {
         if (profile->isProfile) {
@@ -627,6 +821,12 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                 profile->profile_3di_rev_int, profile->query_3di_rev_sequence, NULL, profile->rev_alignment_3di_profile,
                 r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, profile->query_length
             );
+            if (profile->has12St) {
+                createQueryProfile<int32_t, VECSIZE_INT * 1, profile_type>(
+                    profile->profile_12st_rev_int, profile->query_12st_rev_sequence, NULL, profile->rev_alignment_12st_profile,
+                    r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, profile->query_length
+                );
+            }
 #ifdef GAP_POS_SCORING
             createGapProfile<int32_t, VECSIZE_INT * 1>(
                 profile->profile_gDelOpen_rev_int,
@@ -636,7 +836,18 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                 profile->query_length, queryOffset
             );
 #endif
-            bests_reverse = sw_sse2_int<profile_type>(
+            if (profile->has12St) {
+                bests_reverse = sw_sse2_int<profile_type, true>(
+                db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                profile->profile_gDelOpen_rev_int, profile->profile_gDelClose_rev_int, profile->profile_gIns_rev_int,
+#endif
+                profile->profile_aa_rev_int, profile->profile_3di_rev_int,
+                r.score1, maskLen, db_12st_sequence, profile->profile_12st_rev_int
+            );
+            } else {
+                bests_reverse = sw_sse2_int<profile_type>(
                 db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
                 gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
@@ -645,6 +856,7 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                 profile->profile_aa_rev_int, profile->profile_3di_rev_int,
                 r.score1, maskLen
             );
+            }
         } else {
             createQueryProfile<int32_t, VECSIZE_INT * 1, SUBSTITUTIONMATRIX>(
                 profile->profile_aa_rev_int, profile->query_aa_rev_sequence, profile->composition_bias_aa_rev, profile->mat_aa,
@@ -654,15 +866,34 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                 profile->profile_3di_rev_int, profile->query_3di_rev_sequence, profile->composition_bias_ss_rev, profile->mat_3di,
                 r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, 0
             );
-            bests_reverse = sw_sse2_int<SUBSTITUTIONMATRIX>(
-                db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
-                gap_open, gap_extend,
+            if (profile->has12St) {
+                createQueryProfile<int32_t, VECSIZE_INT * 1, SUBSTITUTIONMATRIX>(
+                    profile->profile_12st_rev_int, profile->query_12st_rev_sequence, profile->composition_bias_12st_rev, profile->mat_12st,
+                    r.qEndPos1 + 1, profile->alphabetSize, 0, queryOffset, 0
+                );
+            }
+            if (profile->has12St) {
+                bests_reverse = sw_sse2_int<SUBSTITUTIONMATRIX, true>(
+                    db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                    gap_open, gap_extend,
 #ifdef GAP_POS_SCORING
-                NULL, NULL, NULL,
+                    NULL, NULL, NULL,
 #endif
-                profile->profile_aa_rev_int, profile->profile_3di_rev_int,
-                r.score1, maskLen
-            );
+                    profile->profile_aa_rev_int, profile->profile_3di_rev_int,
+                    r.score1, maskLen,
+                    db_12st_sequence, profile->profile_12st_rev_int
+                );
+            } else {
+                bests_reverse = sw_sse2_int<SUBSTITUTIONMATRIX>(
+                    db_aa_sequence, db_3di_sequence, 1, r.dbEndPos1 + 1, r.qEndPos1 + 1,
+                    gap_open, gap_extend,
+#ifdef GAP_POS_SCORING
+                    NULL, NULL, NULL,
+#endif
+                    profile->profile_aa_rev_int, profile->profile_3di_rev_int,
+                    r.score1, maskLen
+                );
+            }
         }
     }
 
@@ -673,6 +904,8 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
 
     r.dbStartPos1 = bests_reverse.first.ref;
     r.qStartPos1 = r.qEndPos1 - bests_reverse.first.read;
+    TRACE_STRUCTURE("[trace] backtrace starts qStart=%d qEnd=%d dbStart=%d dbEnd=%d\n",
+                    r.qStartPos1, r.qEndPos1, r.dbStartPos1, r.dbEndPos1);
 
     if (r.dbStartPos1 == -1) {
         fprintf(stderr, "Target start position is -1. This should not happen.\n");
@@ -691,6 +924,8 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
     db_length = r.dbEndPos1 - r.dbStartPos1 + 1;
     query_length = r.qEndPos1 - r.qStartPos1 + 1;
     int32_t band_width = abs(db_length - query_length) + 1;
+    TRACE_STRUCTURE("[trace] before banded_sw dbLen=%d qLen=%d band=%d profile=%d\n",
+                    db_length, query_length, band_width, profile->isProfile ? 1 : 0);
 
     cigar* path;
     if (profile->isProfile) {
@@ -706,7 +941,12 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                                       profile->gDelOpen + r.qStartPos1, profile->gDelClose + r.qStartPos1, profile->gIns + r.qStartPos1,
 #endif
                                       band_width,profile->alignment_aa_profile,  profile->query_length,
-                                      profile->alignment_3di_profile, profile->query_length);
+                                      profile->alignment_3di_profile, profile->query_length,
+                                      profile->has12St ? db_12st_sequence + r.dbStartPos1 : NULL,
+                                      profile->has12St ? reinterpret_cast<const int8_t *>(profile->query_12st_sequence + r.qStartPos1) : NULL,
+                                      profile->has12St ? profile->composition_bias_12st + r.qStartPos1 : NULL,
+                                      profile->has12St ? profile->alignment_12st_profile : NULL,
+                                      profile->has12St ? profile->query_length : 0);
     } else {
         path = banded_sw<SUBSTITUTIONMATRIX>(db_aa_sequence + r.dbStartPos1,
                                              db_3di_sequence + r.dbStartPos1,
@@ -720,8 +960,15 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
                                              NULL, NULL, NULL,
 #endif
                                              band_width, profile->mat_aa,  profile->alphabetSize,
-                                             profile->mat_3di, profile->alphabetSize);
+                                             profile->mat_3di, profile->alphabetSize,
+                                             profile->has12St ? db_12st_sequence + r.dbStartPos1 : NULL,
+                                             profile->has12St ? reinterpret_cast<const int8_t *>(profile->query_12st_sequence + r.qStartPos1) : NULL,
+                                             profile->has12St ? profile->composition_bias_12st + r.qStartPos1 : NULL,
+                                             profile->has12St ? profile->mat_12st : NULL,
+                                             profile->has12St ? profile->alphabetSize : 0);
     }
+    TRACE_STRUCTURE("[trace] after banded_sw path=%p len=%d\n",
+                    static_cast<void*>(path), path ? path->length : -1);
     if (path != NULL) {
         r.cigar = path->seq;
         r.cigarLen = path->length;
@@ -729,7 +976,9 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
 
     uint32_t aaIds = 0;
     size_t mStateCnt = 0;
+    TRACE_STRUCTURE("[trace] before computerBacktrace\n");
     computerBacktrace(profile, db_aa_sequence, r, backtrace, aaIds,  mStateCnt);
+    TRACE_STRUCTURE("[trace] after computerBacktrace bt=%zu aaIds=%u\n", backtrace.size(), aaIds);
     r.identicalAACnt = aaIds;
     if(path != NULL) {
         delete[] path->seq;
@@ -739,9 +988,9 @@ StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace (
 }
 
 template
-StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace<StructureSmithWaterman::PROFILE>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const uint8_t, std::string& , StructureSmithWaterman::s_align, const int, const float, const int32_t);
+StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace<StructureSmithWaterman::PROFILE>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const uint8_t, std::string& , StructureSmithWaterman::s_align, const int, const float, const int32_t, const unsigned char*);
 template
-StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace<StructureSmithWaterman::PROFILE_HMM>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const uint8_t, std::string& , StructureSmithWaterman::s_align, const int, const float, const int32_t);
+StructureSmithWaterman::s_align StructureSmithWaterman::alignStartPosBacktrace<StructureSmithWaterman::PROFILE_HMM>(const unsigned char*, const unsigned char*, int32_t, const uint8_t, const uint8_t, const uint8_t, std::string& , StructureSmithWaterman::s_align, const int, const float, const int32_t, const unsigned char*);
 
 void StructureSmithWaterman::computerBacktrace(s_profile * query, const unsigned char * db_aa_sequence,
                                                s_align & alignment, std::string & backtrace,
@@ -801,7 +1050,7 @@ uint32_t StructureSmithWaterman::cigar_int_to_len (uint32_t cigar_int)
     return res;
 }
 
-template <const unsigned int type>
+template <const unsigned int type, bool HAS_12ST>
 std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignment_end> StructureSmithWaterman::sw_sse2_byte (const unsigned char* db_aa_sequence,
                                                                                                                               const unsigned char* db_3di_sequence,
                                                                                                                               int8_t ref_dir,	// 0: forward ref; 1: reverse ref
@@ -821,7 +1070,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
                                                                                                                                                      alignment beginning point. If this score
                                                                                                                                                      is set to 0, it will not be used */
                                                                                                                               uint8_t bias,  /* Shift 0 point to a positive value. */
-                                                                                                                              int32_t maskLen) {
+                                                                                                                              int32_t maskLen,
+                                                                                                                              const unsigned char *db_12st_sequence,
+                                                                                                                              const simd_int *query_12st_profile_byte) {
 #define max16(m, vm) ((m) = simdi8_hmax((vm)));
 
     uint8_t max = 0;		                     /* the max alignment score */
@@ -859,7 +1110,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
     simd_int vGapE = simdi8_set(gap_extend);
 
     /* 16 byte bias vector */
-    simd_int vBias = simdi8_set(2*bias);
+    simd_int vBias = simdi8_set(HAS_12ST ? 3*bias : 2*bias);
 
     simd_int vMaxScore = vZero; /* Trace the highest score of the whole SW matrix. */
     simd_int vMaxMark = vZero; /* Trace the highest score till the previous column. */
@@ -886,6 +1137,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
         vH = simdi8_shiftl (vH, 1); /* Shift the 128-bit value in vH left by 1 byte. */
         const simd_int* vPAA = query_aa_profile_byte + db_aa_sequence[i] * segLen; /* Right part of the query_profile_byte */
         const simd_int* vP3Di = query_3di_profile_byte + db_3di_sequence[i] * segLen; /* Right part of the query_profile_byte */
+        const simd_int* vP12St = HAS_12ST ? query_12st_profile_byte + db_12st_sequence[i] * segLen : NULL;
         //	int8_t* t;
         //	int32_t ti;
         //        fprintf(stderr, "i: %d of %d:\t ", i,segLen);
@@ -900,6 +1152,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
         /* inner loop to process the query sequence */
         for (j = 0; LIKELY(j < segLen); ++j) {
             simd_int score = simdui8_adds(simdi_load(vPAA + j), simdi_load(vP3Di + j));
+            if (HAS_12ST) {
+                score = simdui8_adds(score, simdi_load(vP12St + j));
+            }
 //            int8_t* t;
 //            int32_t ti;
 //            fprintf(stderr, "score: ");
@@ -1090,7 +1345,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
 #undef max16
 }
 
-template <const unsigned int type>
+template <const unsigned int type, bool HAS_12ST>
 std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignment_end> StructureSmithWaterman::sw_sse2_word (const unsigned char* db_aa_sequence,
                                                                                                                               const unsigned char* db_3di_sequence,
                                                                                                                               int8_t ref_dir,	// 0: forward ref; 1: reverse ref
@@ -1106,7 +1361,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
                                                                                                                               const simd_int*query_aa_profile_word,
                                                                                                                               const simd_int*query_3di_profile_word,
                                                                                                                               uint16_t terminate,
-                                                                                                                              int32_t maskLen) {
+                                                                                                                              int32_t maskLen,
+                                                                                                                              const unsigned char *db_12st_sequence,
+                                                                                                                              const simd_int *query_12st_profile_word) {
 
 #define max8(m, vm) ((m) = simdi16_hmax((vm)));
 
@@ -1169,6 +1426,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
 
         const simd_int* vPAA = query_aa_profile_word + db_aa_sequence[i] * segLen; /* Right part of the query_profile_byte */
         const simd_int* vP3Di = query_3di_profile_word + db_3di_sequence[i] * segLen; /* Right part of the query_profile_byte */
+        const simd_int* vP12St = HAS_12ST ? query_12st_profile_word + db_12st_sequence[i] * segLen : NULL;
 
         pvHLoad = pvHStore;
         pvHStore = pv;
@@ -1176,6 +1434,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
         /* inner loop to process the query sequence */
         for (j = 0; LIKELY(j < segLen); j ++) {
             simd_int score = simdi16_adds(simdi_load(vPAA + j), simdi_load(vP3Di + j));
+            if (HAS_12ST) {
+                score = simdi16_adds(score, simdi_load(vP12St + j));
+            }
             vH = simdi16_adds(vH, score);
 
             /* Get max from vH, vE and vF. */
@@ -1322,7 +1583,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
 }
 
 
-template <const unsigned int type>
+template <const unsigned int type, bool HAS_12ST>
 std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignment_end> StructureSmithWaterman::sw_sse2_int(
     const unsigned char* db_aa_sequence,
     const unsigned char* db_3di_sequence,
@@ -1339,7 +1600,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
     const simd_int* query_aa_profile_int,
     const simd_int* query_3di_profile_int,
     uint32_t terminate,
-    int32_t maskLen) {
+    int32_t maskLen,
+    const unsigned char *db_12st_sequence,
+    const simd_int *query_12st_profile_int) {
 #define max4(m, vm) ((m) = simdi32_hmax((vm)));
 
     uint32_t max = 0; /* the max alignment score */
@@ -1401,6 +1664,7 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
 
         const simd_int* vPAA = query_aa_profile_int + db_aa_sequence[i] * segLen; /* Right part of the query_profile_byte */
         const simd_int* vP3Di = query_3di_profile_int + db_3di_sequence[i] * segLen; /* Right part of the query_profile_byte */
+        const simd_int* vP12St = HAS_12ST ? query_12st_profile_int + db_12st_sequence[i] * segLen : NULL;
 
         pvHLoad = pvHStore;
         pvHStore = pv;
@@ -1408,6 +1672,9 @@ std::pair<StructureSmithWaterman::alignment_end, StructureSmithWaterman::alignme
         /* inner loop to process the query sequence */
         for (j = 0; LIKELY(j < segLen); j ++) {
             simd_int score = simdi32_add(simdi_load(vPAA + j), simdi_load(vP3Di + j));
+            if (HAS_12ST) {
+                score = simdi32_add(score, simdi_load(vP12St + j));
+            }
             vH = simdi32_add(vH, score);
 
             /* Get max from vH, vE and vF. */
@@ -1557,10 +1824,14 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
                                       Sequence* q_3di,
                                       const int8_t* mat_aa,
                                       const int8_t* mat_3di,
-                                      const BaseMatrix *m){
+                                      const BaseMatrix *m,
+                                      Sequence* q_12st,
+                                      const int8_t* mat_12st,
+                                      const BaseMatrix *m12st){
     profile->bias = 0;
     const int32_t alphabetSize = m->alphabetSize;
     int32_t compositionBias = 0;
+    profile->has12St = (q_12st != NULL && mat_12st != NULL);
     if (aaBiasCorrection && Parameters::isEqualDbtype(q_3di->getSeqType(), Parameters::DBTYPE_AMINO_ACIDS)) {
         SubstitutionMatrix::calcLocalAaBiasCorrection(m, q_aa->numSequence, q_aa->L, tmp_composition_bias, 1.0);
         for (int i =0; i < q_aa->L; i++) {
@@ -1572,16 +1843,34 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
             profile->composition_bias_ss[i] = (int8_t) (tmp_composition_bias[i] < 0.0) ? tmp_composition_bias[i] - 0.5 : tmp_composition_bias[i] + 0.5;
             compositionBias = (compositionBias < profile->composition_bias_ss[i]) ? compositionBias : profile->composition_bias_ss[i];
         }
+        // 12-state channel: correct against the 12-state substitution matrix and its background.
+        // The 12st query sequence and m12st share the same (native) alphabet index space, so the
+        // per-position bias is self-consistent regardless of any letter remapping applied to the
+        // SIMD substitution profile downstream.
+        if (profile->has12St && m12st != NULL) {
+            SubstitutionMatrix::calcLocalAaBiasCorrection(m12st, q_12st->numSequence, q_12st->L, tmp_composition_bias, aaBiasCorrectionScale);
+            for (int i = 0; i < q_12st->L; i++) {
+                profile->composition_bias_12st[i] = (int8_t) (tmp_composition_bias[i] < 0.0) ? tmp_composition_bias[i] - 0.5 : tmp_composition_bias[i] + 0.5;
+                compositionBias = (compositionBias < profile->composition_bias_12st[i]) ? compositionBias : profile->composition_bias_12st[i];
+            }
+        } else {
+            memset(profile->composition_bias_12st, 0, q_aa->L * sizeof(int8_t));
+        }
         compositionBias = std::min(compositionBias, 0);
     } else {
         memset(profile->composition_bias_aa, 0, q_aa->L * sizeof(int8_t));
         memset(profile->composition_bias_ss, 0, q_aa->L * sizeof(int8_t));
+        memset(profile->composition_bias_12st, 0, q_aa->L * sizeof(int8_t));
     }
     // copy memory to local memory todo: maybe change later
     memcpy(profile->mat_aa, mat_aa, alphabetSize * alphabetSize * sizeof(int8_t));
     memcpy(profile->mat_3di, mat_3di, alphabetSize * alphabetSize * sizeof(int8_t));
     memcpy(profile->query_aa_sequence, q_aa->numSequence, q_aa->L);
     memcpy(profile->query_3di_sequence, q_3di->numSequence, q_3di->L);
+    if (profile->has12St) {
+        memcpy(profile->mat_12st, mat_12st, alphabetSize * alphabetSize * sizeof(int8_t));
+        memcpy(profile->query_12st_sequence, q_12st->numSequence, q_12st->L);
+    }
 
     bool isProfile = Parameters::isEqualDbtype(q_3di->getSequenceType(), Parameters::DBTYPE_HMM_PROFILE) &&
                      Parameters::isEqualDbtype(q_aa->getSequenceType(),  Parameters::DBTYPE_HMM_PROFILE);
@@ -1599,11 +1888,18 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
         std::reverse_copy(profile->gDelOpen + 1, profile->gDelOpen + q_3di->L, profile->gDelClose_rev + 1);
         std::reverse_copy(profile->gDelClose + 1, profile->gDelClose + q_3di->L, profile->gDelOpen_rev + 1);
 #endif
-        memcpy(profile->alignment_aa_profile, q_aa->getAlignmentProfile(), q_aa->L * Sequence::PROFILE_AA_SIZE * sizeof(int8_t));
-        memcpy(profile->alignment_3di_profile, q_3di->getAlignmentProfile(), q_3di->L * Sequence::PROFILE_AA_SIZE * sizeof(int8_t));
+        const int32_t aaProfileSize = q_aa->L * alphabetSize;
+        const int32_t diProfileSize = q_3di->L * alphabetSize;
+        memcpy(profile->alignment_aa_profile, q_aa->getAlignmentProfile(), aaProfileSize * sizeof(int8_t));
+        memcpy(profile->alignment_3di_profile, q_3di->getAlignmentProfile(), diProfileSize * sizeof(int8_t));
         // set neutral state 'X' (score=0)
         memset(profile->alignment_aa_profile + ((alphabetSize - 1) * q_aa->L), 0, q_aa->L * sizeof(int8_t));
         memset(profile->alignment_3di_profile + ((alphabetSize - 1) * q_3di->L), 0, q_3di->L * sizeof(int8_t));
+        if (profile->has12St) {
+            const int32_t ss12ProfileSize = q_12st->L * alphabetSize;
+            memcpy(profile->alignment_12st_profile, q_12st->getAlignmentProfile(), ss12ProfileSize * sizeof(int8_t));
+            memset(profile->alignment_12st_profile + ((alphabetSize - 1) * q_12st->L), 0, q_12st->L * sizeof(int8_t));
+        }
     }
 
     /* Find the bias to use in the substitution matrix */
@@ -1611,12 +1907,19 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
 
 
     if (isProfile) {
-        int32_t mat3DiProfileSize = q_3di->L * Sequence::PROFILE_AA_SIZE;
+        int32_t aaProfileSize = q_aa->L * alphabetSize;
+        int32_t mat3DiProfileSize = q_3di->L * alphabetSize;
         for (int32_t i = 0; i < mat3DiProfileSize; i++) {
             bias = std::min(profile->alignment_3di_profile[i], bias);
         }
-        for (int32_t i = 0; i < mat3DiProfileSize; i++) {
+        for (int32_t i = 0; i < aaProfileSize; i++) {
             bias = std::min(profile->alignment_aa_profile[i], bias);
+        }
+        if (profile->has12St) {
+            int32_t mat12StProfileSize = q_12st->L * alphabetSize;
+            for (int32_t i = 0; i < mat12StProfileSize; i++) {
+                bias = std::min(profile->alignment_12st_profile[i], bias);
+            }
         }
     }else{
         int32_t mat3DiSize = q_3di->subMat->alphabetSize * q_3di->subMat->alphabetSize;
@@ -1629,7 +1932,14 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
         for (int32_t i = 0; i < matAASize; i++){
             biasAA = std::min(biasAA, mat_aa[i]);
         }
-        bias = bias3Di + biasAA;
+        int8_t bias12St = 0;
+        if (profile->has12St) {
+            int32_t mat12StSize = q_12st->subMat->alphabetSize * q_12st->subMat->alphabetSize;
+            for (int32_t i = 0; i < mat12StSize; i++) {
+                bias12St = std::min(bias12St, mat_12st[i]);
+            }
+        }
+        bias = bias3Di + biasAA + bias12St;
     }
 
     bias = abs(bias) + abs(compositionBias);
@@ -1641,14 +1951,26 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
                                                              profile->alignment_aa_profile, q_aa->L, alphabetSize, profile->bias, 0, q_aa->L);
         createQueryProfile<int8_t, VECSIZE_INT * 4, PROFILE>(profile->profile_3di_byte, profile->query_3di_sequence, NULL,
                                                              profile->alignment_3di_profile, q_3di->L, alphabetSize, profile->bias, 0, q_3di->L);
+        if (profile->has12St) {
+            createQueryProfile<int8_t, VECSIZE_INT * 4, PROFILE>(profile->profile_12st_byte, profile->query_12st_sequence, NULL,
+                                                                 profile->alignment_12st_profile, q_12st->L, alphabetSize, profile->bias, 0, q_12st->L);
+        }
         createQueryProfile<int16_t, VECSIZE_INT * 2, PROFILE>(profile->profile_aa_word,profile->query_aa_sequence,NULL,
                                                               profile->alignment_aa_profile,q_aa->L, alphabetSize, 0, 0, q_aa->L);
         createQueryProfile<int16_t, VECSIZE_INT * 2, PROFILE>(profile->profile_3di_word,profile->query_3di_sequence,NULL,
                                                               profile->alignment_3di_profile,q_3di->L, alphabetSize, 0, 0, q_3di->L);
+        if (profile->has12St) {
+            createQueryProfile<int16_t, VECSIZE_INT * 2, PROFILE>(profile->profile_12st_word, profile->query_12st_sequence, NULL,
+                                                                  profile->alignment_12st_profile, q_12st->L, alphabetSize, 0, 0, q_12st->L);
+        }
         createQueryProfile<int32_t, VECSIZE_INT * 1, PROFILE>(profile->profile_aa_int, profile->query_aa_sequence, NULL,
                                                               profile->alignment_aa_profile,q_aa->L, alphabetSize, 0, 0, q_aa->L);
         createQueryProfile<int32_t, VECSIZE_INT * 1, PROFILE>(profile->profile_3di_int, profile->query_3di_sequence, NULL,
                                                               profile->alignment_3di_profile,q_3di->L, alphabetSize, 0, 0, q_3di->L);
+        if (profile->has12St) {
+            createQueryProfile<int32_t, VECSIZE_INT * 1, PROFILE>(profile->profile_12st_int, profile->query_12st_sequence, NULL,
+                                                                  profile->alignment_12st_profile, q_12st->L, alphabetSize, 0, 0, q_12st->L);
+        }
 #ifdef GAP_POS_SCORING
         createGapProfile<int8_t, VECSIZE_INT * 4>(profile->profile_gDelOpen_byte, profile->profile_gDelClose_byte,
                                                   profile->profile_gIns_byte, profile->gDelOpen, profile->gDelClose, q_3di->gIns, q_3di->L, 0);
@@ -1683,6 +2005,20 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
                                                                          profile->query_3di_sequence,
                                                                          profile->composition_bias_ss, profile->mat_3di,
                                                                          q_3di->L, alphabetSize, 0, 0, 0);
+        if (profile->has12St) {
+            createQueryProfile<int8_t, VECSIZE_INT * 4, SUBSTITUTIONMATRIX>(profile->profile_12st_byte,
+                                                                            profile->query_12st_sequence,
+                                                                            profile->composition_bias_12st, profile->mat_12st,
+                                                                            q_12st->L, alphabetSize, bias, 0, 0);
+            createQueryProfile<int16_t, VECSIZE_INT * 2, SUBSTITUTIONMATRIX>(profile->profile_12st_word,
+                                                                             profile->query_12st_sequence,
+                                                                             profile->composition_bias_12st, profile->mat_12st,
+                                                                             q_12st->L, alphabetSize, 0, 0, 0);
+            createQueryProfile<int32_t, VECSIZE_INT * 1, SUBSTITUTIONMATRIX>(profile->profile_12st_int,
+                                                                             profile->query_12st_sequence,
+                                                                             profile->composition_bias_12st, profile->mat_12st,
+                                                                             q_12st->L, alphabetSize, 0, 0, 0);
+        }
     }
     for(int32_t i = 0; i< alphabetSize; i++) {
         profile->profile_aa_word_linear[i] = &profile_aa_word_linear_data[i*q_aa->L];
@@ -1698,6 +2034,15 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
             profile->profile_aa_int_linear[i][j] = mat_aa[i * alphabetSize + q_aa->numSequence[j]] + profile->composition_bias_ss[j];
             profile->profile_3di_int_linear[i][j] = mat_3di[i * alphabetSize + q_3di->numSequence[j]];
         }
+
+        if (profile->has12St) {
+            profile->profile_12st_word_linear[i] = &profile_12st_word_linear_data[i*q_12st->L];
+            profile->profile_12st_int_linear[i] = &profile_12st_int_linear_data[i*q_12st->L];
+            for (int j = 0; j < q_12st->L; j++) {
+                profile->profile_12st_word_linear[i][j] = mat_12st[i * alphabetSize + q_12st->numSequence[j]];
+                profile->profile_12st_int_linear[i][j] = mat_12st[i * alphabetSize + q_12st->numSequence[j]];
+            }
+        }
     }
 
     // create reverse structures
@@ -1705,6 +2050,10 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
     std::reverse_copy(  profile->query_3di_sequence, profile->query_3di_sequence + q_3di->L, profile->query_3di_rev_sequence);
     std::reverse_copy(  profile->composition_bias_aa, profile->composition_bias_aa + q_aa->L, profile->composition_bias_aa_rev);
     std::reverse_copy(  profile->composition_bias_ss, profile->composition_bias_ss + q_3di->L, profile->composition_bias_ss_rev);
+    if (profile->has12St) {
+        std::reverse_copy(profile->query_12st_sequence, profile->query_12st_sequence + q_12st->L, profile->query_12st_rev_sequence);
+        std::reverse_copy(profile->composition_bias_12st, profile->composition_bias_12st + q_12st->L, profile->composition_bias_12st_rev);
+    }
 
     profile->query_length = q_aa->L;
     profile->alphabetSize = alphabetSize;
@@ -1717,6 +2066,11 @@ void StructureSmithWaterman::ssw_init(Sequence* q_aa,
             const int8_t *startToRead3Di = &profile->alignment_3di_profile[i * q_3di->L];
             int8_t *startToWrite3Di = &profile->rev_alignment_3di_profile[i * q_3di->L];
             std::reverse_copy(startToRead3Di, startToRead3Di + q_3di->L, startToWrite3Di);
+            if (profile->has12St) {
+                const int8_t *startToRead12St = &profile->alignment_12st_profile[i * q_12st->L];
+                int8_t *startToWrite12St = &profile->rev_alignment_12st_profile[i * q_12st->L];
+                std::reverse_copy(startToRead12St, startToRead12St + q_12st->L, startToWrite12St);
+            }
         }
     }
 }
@@ -1728,7 +2082,9 @@ StructureSmithWaterman::cigar * StructureSmithWaterman::banded_sw(const unsigned
 #ifdef GAP_POS_SCORING
                                                                   uint8_t *gDelOpen, uint8_t *gDelClose, uint8_t *gIns,
 #endif
-                                                                  int32_t band_width, const int8_t *mat_aa, int32_t nAA, const int8_t *mat_3di, int32_t n3Di) {
+                                                                  int32_t band_width, const int8_t *mat_aa, int32_t nAA, const int8_t *mat_3di, int32_t n3Di,
+                                                                  const unsigned char *db_12st_sequence, const int8_t *query_12st_sequence,
+                                                                  const int8_t *compositionBias12St, const int8_t *mat_12st, int32_t n12St) {
     /*! @function
      @abstract  Round an integer to the next closest power-2 integer.
      @param  x  integer to be rounded (in place)
@@ -1832,10 +2188,16 @@ StructureSmithWaterman::cigar * StructureSmithWaterman::banded_sw(const unsigned
                 if(type == SUBSTITUTIONMATRIX){
                     temp2 = h_b[d] + mat_aa[query_aa_sequence[i] * nAA + db_aa_sequence[j]] + compositionBiasAA[i]
                             + mat_3di[query_3di_sequence[i] * n3Di + db_3di_sequence[j]] + compositionBiasSS[i];
+                    if (mat_12st != NULL && db_12st_sequence != NULL && query_12st_sequence != NULL && compositionBias12St != NULL) {
+                        temp2 += mat_12st[query_12st_sequence[i] * n12St + db_12st_sequence[j]] + compositionBias12St[i];
+                    }
                 }
                 if(type == PROFILE || type == PROFILE_HMM) {
                     temp2 = h_b[d] + mat_aa[db_aa_sequence[j] * nAA + (queryStart + i)]
                             + mat_3di[db_3di_sequence[j] * n3Di + (queryStart + i)];
+                    if (mat_12st != NULL && db_12st_sequence != NULL) {
+                        temp2 += mat_12st[db_12st_sequence[j] * n12St + (queryStart + i)];
+                    }
                 }
 
                 h_c[u] = temp1 > temp2 ? temp1 : temp2;

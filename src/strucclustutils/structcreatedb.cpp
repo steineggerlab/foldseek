@@ -8,6 +8,7 @@
 #include "FastSort.h"
 
 #include "structureto3di.h"
+#include "structureto12st.h"
 #include "SubstitutionMatrix.h"
 #include "GemmiWrapper.h"
 #include "PulchraWrapper.h"
@@ -268,6 +269,7 @@ void addMissingAtomsInStructure(GemmiWrapper &readStructure, PulchraWrapper &pul
 
 size_t
 writeStructureEntry(SubstitutionMatrix & mat, GemmiWrapper & readStructure, StructureTo3Di & structureTo3Di,
+                    StructureTo12St & structureTo12St,
                     PulchraWrapper & pulchra, std::vector<char> & alphabet3di, std::vector<char> & alphabetAA,
                     std::vector<int8_t> & camol, std::string & header, std::vector<unsigned int> & resId,
                     DBWriter & aadbw, DBWriter & hdbw, DBWriter & torsiondbw, DBWriter & cadbw, int chainNameMode,
@@ -323,12 +325,22 @@ writeStructureEntry(SubstitutionMatrix & mat, GemmiWrapper & readStructure, Stru
                                                         &readStructure.c[chainStart],
                                                         &readStructure.cb[chainStart],
                                                         chainLen);
+        char * states12st = structureTo12St.structure2states(&readStructure.ca[chainStart],
+                                                             &readStructure.n[chainStart],
+                                                             &readStructure.c[chainStart],
+                                                             &readStructure.cb[chainStart],
+                                                             chainLen);
         for (size_t pos = 0; pos < chainLen; pos++) {
-            if (readStructure.ca_bfactor[pos] < maskBfactorThreshold) {
+            if (par.useAuxScoring) {
+                alphabet3di.push_back(static_cast<char>(states[pos] * Alphabet12St::STATE_CNT + states12st[pos]));
+            } else if (readStructure.ca_bfactor[pos] < maskBfactorThreshold) {
                 alphabet3di.push_back(tolower(mat.num2aa[static_cast<int>(states[pos])]));
-                alphabetAA.push_back(tolower(readStructure.ami[chainStart+pos]));
             } else {
                 alphabet3di.push_back(mat.num2aa[static_cast<int>(states[pos])]);
+            }
+            if (readStructure.ca_bfactor[pos] < maskBfactorThreshold) {
+                alphabetAA.push_back(tolower(readStructure.ami[chainStart+pos]));
+            } else {
                 alphabetAA.push_back(readStructure.ami[chainStart+pos]);
             }
             if (idbw != NULL) {
@@ -735,7 +747,10 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
     Debug(Debug::INFO) << "Output file: " << outputName << "\n";
     SORT_PARALLEL(par.filenames.begin(), par.filenames.end());
 
-    DBWriter torsiondbw((outputName+"_ss").c_str(), (outputName+"_ss.index").c_str(), static_cast<unsigned int>(par.threads), par.compressed, Parameters::DBTYPE_AMINO_ACIDS);
+    int ssDbtype = par.useAuxScoring
+        ? DBReader<unsigned int>::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS, Parameters::DBTYPE_EXTENDED_AUX_SEQ)
+        : Parameters::DBTYPE_AMINO_ACIDS;
+    DBWriter torsiondbw((outputName+"_ss").c_str(), (outputName+"_ss.index").c_str(), static_cast<unsigned int>(par.threads), par.compressed, ssDbtype);
     torsiondbw.open();
     DBWriter hdbw((outputName+"_h").c_str(), (outputName+"_h.index").c_str(), static_cast<unsigned int>(par.threads), par.compressed, Parameters::DBTYPE_GENERIC_DB);
     hdbw.open();
@@ -841,6 +856,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
 #endif
             //recon_related
             StructureTo3Di structureTo3Di;
+            StructureTo12St structureTo12St;
             PulchraWrapper pulchra;
             GemmiWrapper readStructure;
             std::vector<char> alphabet3di;
@@ -931,7 +947,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
 
                     __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
                     writeStructureEntry(
-                        mat, readStructure, structureTo3Di, pulchra,
+                        mat, readStructure, structureTo3Di, structureTo12St, pulchra,
                         alphabet3di, alphabetAA, camol, header, resId, aadbw, hdbw, torsiondbw, cadbw,
                         par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
                         globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
@@ -954,6 +970,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
 #endif
         //recon_related
         StructureTo3Di structureTo3Di;
+        StructureTo12St structureTo12St;
         PulchraWrapper pulchra;
         GemmiWrapper readStructure;
         std::vector<char> alphabet3di;
@@ -979,7 +996,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
             // clear memory
             writeStructureEntry(
-                mat, readStructure, structureTo3Di,  pulchra,
+                mat, readStructure, structureTo3Di, structureTo12St, pulchra,
                 alphabet3di, alphabetAA, camol, header, resId, aadbw, hdbw, torsiondbw, cadbw,
                 par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
                 globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
@@ -1020,6 +1037,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
             StructureTo3Di structureTo3Di;
+            StructureTo12St structureTo12St;
             PulchraWrapper pulchra;
             GemmiWrapper readStructure;
             std::vector<char> alphabet3di;
@@ -1036,10 +1054,32 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 // pull the next non-empty key from the shared manifest
 #pragma omp critical (gcslist)
                 {
-                    ssize_t read;
-                    while ((read = getline(&manifestLine, &manifestLen, manifest)) != -1) {
-                        if (read > 0 && manifestLine[read - 1] == '\n') {
-                            manifestLine[--read] = '\0';
+                    bool skipFilter = filter != '\0' && obj_name.length() >= 9 && obj_name[8] == filter;
+                    bool allowedSuffix = Util::endsWith(".cif", obj_name) || Util::endsWith(".pdb", obj_name);
+                    if (skipFilter && allowedSuffix) {
+                        unsigned int thread_idx = 0;
+#ifdef OPENMP
+                        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                        progress.updateProgress();
+
+                        auto reader = client.ReadObject(bucket_name, obj_name);
+                        if (!reader.status().ok()) {
+                            Debug(Debug::ERROR) << reader.status().message() << "\n";
+                        } else {
+                            std::string contents{std::istreambuf_iterator<char>{reader}, {}};
+                            if (readStructure.loadFromBuffer(contents.c_str(), contents.size(), obj_name, inputFormat) == false) {
+                                incorrectFiles++;
+                            } else {
+                                __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
+                                writeStructureEntry(
+                                    mat, readStructure, structureTo3Di, structureTo12St, pulchra,
+                                    alphabet3di, alphabetAA, camol, header, aadbw, hdbw, torsiondbw, cadbw,
+                                    par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
+                                    globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
+                                    mappingWriter, foldcompWriter
+                                );
+                            }
                         }
                         if (read == 0) {
                             continue;
@@ -1094,6 +1134,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
 #pragma omp parallel default(none) shared(par, torsiondbw, hdbw, cadbw, aadbw, idbw, mat, progress, globalCnt, globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName, reader, mappingWriter, foldcompWriter, inputFormat, inputCompressionFormat) reduction(+:incorrectFiles, tooShort, notProtein, needToWriteModel)
         {
             StructureTo3Di structureTo3Di;
+            StructureTo12St structureTo12St;
             PulchraWrapper pulchra;
             GemmiWrapper readStructure;
             std::vector<char> alphabet3di;
@@ -1131,7 +1172,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 } else {
                     __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
                     writeStructureEntry(
-                        mat, readStructure, structureTo3Di,  pulchra,
+                        mat, readStructure, structureTo3Di, structureTo12St, pulchra,
                         alphabet3di, alphabetAA, camol, header, resId, aadbw, hdbw, torsiondbw, cadbw,
                         par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
                         globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
@@ -1197,7 +1238,10 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
         DBReader<unsigned int> torsiondbr_reorder((outputName+"_ss").c_str(), (outputName+"_ss.index").c_str(), par.threads, DBReader<unsigned int>::USE_INDEX|DBReader<unsigned int>::USE_DATA);
         torsiondbr_reorder.open(DBReader<unsigned int>::NOSORT);
         torsiondbr_reorder.readMmapedDataInMemory();
-        DBWriter torsiondbw_reorder((outputName+"_ss").c_str(), (outputName+"_ss.index").c_str(), static_cast<unsigned int>(par.threads), par.compressed, Parameters::DBTYPE_AMINO_ACIDS);
+        int ssDbtype_reorder = par.useAuxScoring
+            ? DBReader<unsigned int>::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS, Parameters::DBTYPE_EXTENDED_AUX_SEQ)
+            : Parameters::DBTYPE_AMINO_ACIDS;
+        DBWriter torsiondbw_reorder((outputName+"_ss").c_str(), (outputName+"_ss.index").c_str(), static_cast<unsigned int>(par.threads), par.compressed, ssDbtype_reorder);
         torsiondbw_reorder.open();
         reorderDbByIdOrder(torsiondbw_reorder, torsiondbr_reorder, mappingOrder);
         torsiondbw_reorder.close(true);

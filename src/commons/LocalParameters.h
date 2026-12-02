@@ -51,6 +51,10 @@ public:
     static const int STRUCTTY_MODE_ALIGN_FS = 7;
     static const int STRUCTTY_MODE_ALIGN_NEAR = 8;
 
+    static const int EVALUE_NN_MODE_LEGACY = 0;
+    static const int EVALUE_NN_MODE_WINDOW = 1;
+    static const int EVALUE_NN_MODE_LEGACY_12ST = 2;
+
     static const int TMSCORE_THRESHOLD_MODE_ALIGNMENT = 0;
     static const int TMSCORE_THRESHOLD_MODE_QUERY = 1;
     static const int TMSCORE_THRESHOLD_MODE_TARGET = 2;
@@ -104,6 +108,9 @@ public:
     static const int OUTFMT_INTERFACE_LDDT =66;
     static const int OUTFMT_COMPLEX_QNAME = 67;
     static const int OUTFMT_COMPLEX_TNAME = 68;
+    static const int OUTFMT_GSCORE = 71;
+    static const int OUTFMT_Q12ST = 72;
+    static const int OUTFMT_T12ST = 73;
 
     static const int COORD_STORE_MODE_CA_FLOAT = 1;
     static const int COORD_STORE_MODE_CA_DIFF  = 2;
@@ -166,6 +173,7 @@ public:
     std::vector<MMseqsParameter *> interfacesearchworkflow;
     std::vector<MMseqsParameter *> easyinterfacesearchworkflow;
     std::vector<MMseqsParameter *> structtyworkflow;
+    std::vector<MMseqsParameter *> add12st;
 
     PARAMETER(PARAM_TMSCORE_THRESHOLD)
     PARAMETER(PARAM_TMSCORE_THRESHOLD_MODE)
@@ -210,6 +218,11 @@ public:
     PARAMETER(PARAM_STRUCTTY_SS)
     PARAMETER(PARAM_CANDIDATE_SEEDS)
     PARAMETER(PARAM_REFINE_SEEDS)
+    PARAMETER(PARAM_SUBMAT_12ST_SCALE)
+    PARAMETER(PARAM_SS_12ST)
+    PARAMETER(PARAM_USE_REVERSE_SCORE)
+    PARAMETER(PARAM_EVALUE_NN_MODE)
+    PARAMETER(PARAM_EVALUE_12ST_PROFILE_COMP)
 
     float tmScoreThr;
     int tmScoreThrMode;
@@ -253,6 +266,10 @@ public:
     bool structtyShowStructure;
     int candidateSeeds;
     int refineSeeds;
+    float submat12stScale;
+    int useReverseScore;
+    int evalueNNMode;
+    int evalue12StProfileComp;
 
     static std::vector<int> getOutputFormat(
         int formatMode, const std::string &outformat, bool &needSequences, bool &need3Di, bool &needBacktrace, bool &needFullHeaders,
