@@ -9,6 +9,31 @@ notExists() {
 	[ ! -f "$1" ]
 }
 
+abspath() {
+    if [ -d "$1" ]; then
+        (cd "$1"; pwd)
+    elif [ -f "$1" ]; then
+        if [ -z "${1##*/*}" ]; then
+            echo "$(cd "${1%/*}"; pwd)/${1##*/}"
+        else
+            echo "$(pwd)/$1"
+        fi
+    elif [ -d "$(dirname "$1")" ]; then
+        echo "$(cd "$(dirname "$1")"; pwd)/$(basename "$1")"
+    fi
+}
+
+fake_pref() {
+    QDB="$1"
+    TDB="$2"
+    RES="$3"
+    rm -f "${RES}" "${RES}.index" "${RES}.dbtype"
+    ln -s "$(abspath "${TDB}.index")" "${RES}"
+    INDEX_SIZE="$(wc -c < "${TDB}.index")"
+    awk -v size="$INDEX_SIZE" '{ print $1"\t0\t"size; }' "${QDB}.index" > "${RES}.index"
+    awk 'BEGIN { printf("%c%c%c%c",7,0,0,0); exit; }' > "${RES}.dbtype"
+}
+
 QUERYDB="$1"
 
 STEP=0
@@ -112,15 +137,9 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
     # create profiles
     if [ $STEP -ne $((NUM_IT - 1)) ]; then
         if notExists "$TMP_PATH/profile_${STEP}.dbtype"; then
-            if [ -n "$SS12_ONLY_FIRST_IT" ]; then
-                # shellcheck disable=SC2086
-                FOLDSEEK_DISABLE_SS12_PROFILE=1 "$MMSEQS" result2profile "${QUERYDB}" "${TARGET_ALIGNMENT}${INDEXEXT}" "$TMP_PATH/aln_${STEP}" "$TMP_PATH/profile_${STEP}" ${VERBOSITY_THREADS_PAR} ${PROFILE_EVAL} \
-                    || fail "Create profile died"
-            else
-                # shellcheck disable=SC2086
-                "$MMSEQS" result2profile "${QUERYDB}" "${TARGET_ALIGNMENT}${INDEXEXT}" "$TMP_PATH/aln_${STEP}" "$TMP_PATH/profile_${STEP}" ${VERBOSITY_THREADS_PAR} ${PROFILE_EVAL} \
-                    || fail "Create profile died"
-            fi
+            # shellcheck disable=SC2086
+            "$MMSEQS" result2profile "${QUERYDB}" "${TARGET_ALIGNMENT}${INDEXEXT}" "$TMP_PATH/aln_${STEP}" "$TMP_PATH/profile_${STEP}" ${VERBOSITY_THREADS_PAR} ${PROFILE_EVAL} \
+                || fail "Create profile died"
         fi
     fi
 	QUERYDB="$TMP_PATH/profile_${STEP}"
