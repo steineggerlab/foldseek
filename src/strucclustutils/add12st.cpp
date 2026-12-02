@@ -25,7 +25,7 @@ int add12st(int argc, const char **argv, const Command &command) {
     std::string dbCa = dbBase + "_ca";
     std::string dbCaIndex = dbBase + "_ca.index";
 
-    // Check that _ss exists and is old format (no 12st)
+    // nothing to do if _ss already has the 12-state alphabet
     DBReader<unsigned int> ssReader(dbSs.c_str(), dbSsIndex.c_str(), par.threads,
                                     DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
     ssReader.open(DBReader<unsigned int>::NOSORT);
@@ -46,10 +46,11 @@ int add12st(int argc, const char **argv, const Command &command) {
                                     DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
     caReader.open(DBReader<unsigned int>::NOSORT);
 
-    // Move old _ss to _ss_old
-    // TODO: this only handles a single data file. A split database keeps its data in
-    // db_ss.0, db_ss.1, ... and the moves below will not find them, so add12st has to
-    // iterate over ssReader.getDataFileCnt() instead of assuming one file.
+    // Move old _ss to _ss_old; the moves below handle a single data file only
+    if (ssReader.getDataFileCnt() > 1) {
+        Debug(Debug::ERROR) << "add12st does not support databases split into several data files (" << dbSs << ".0, .1, ...)\n";
+        EXIT(EXIT_FAILURE);
+    }
     std::string dbSsOld = dbBase + "_ss_old";
     std::string dbSsOldIndex = dbBase + "_ss_old.index";
     std::string dbSsOldDbtype = dbBase + "_ss_old.dbtype";

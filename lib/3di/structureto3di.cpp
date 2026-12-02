@@ -81,7 +81,7 @@ Vec3 StructureTo3DiBase::calcVirtualCenter(Vec3 ca, Vec3 cb, Vec3 n,
 
     Vec3 v = sub(cb, ca);
 
-    // Step 1: normal angle (between CA-N and CA-VIRT)
+    // normal angle (between CA-N and CA-VIRT)
     Vec3 a = sub(cb, ca);
     Vec3 b = sub(n, ca);
     Vec3 k = norm(cross(a, b)); // axis of rotation
@@ -89,8 +89,8 @@ Vec3 StructureTo3DiBase::calcVirtualCenter(Vec3 ca, Vec3 cb, Vec3 n,
     v = add(add(scale(v, cos(alpha)), scale(cross(k, v), sin(alpha))),
             scale(scale(k, dot(k, v)), 1 - cos(alpha)));
 
-    // Step 2: dihedral angle (axis: CB-CA, matching Python implementation)
-    k = norm(sub(cb, ca));  // Use CB-CA as rotation axis (matches Python)
+    // dihedral angle (axis: CA-CB)
+    k = norm(sub(cb, ca));
     v = add(add(scale(v, cos(beta)), scale(cross(k, v), sin(beta))),
             scale(scale(k, dot(k, v)), 1 - cos(beta)));
 
@@ -107,19 +107,18 @@ double StructureTo3DiBase::calcDistanceBetween(Vec3 & a, Vec3 & b){
 
 void StructureTo3DiBase::replaceCBWithVirtualCenter(Vec3 * ca, Vec3 * n,
                                 Vec3 * c, Vec3 * cb, const size_t len){
-    // Fix CB positions and create virtual center, but don't modify cb array
+    // fill in missing CB positions; the virtual centers are stored separately, cb keeps the C-betas
     virtualCenter.resize(len);
     for (size_t i = 0; i < len; i++){
         Vec3 cbPos = cb[i];
         if (std::isnan(cb[i].x)){
             cbPos = approxCBetaPosition(ca[i], n[i], c[i]);
-            cb[i] = cbPos;  // Fix missing CB positions
+            cb[i] = cbPos;
         }
         Vec3 virtCenter = calcVirtualCenter(ca[i], cbPos, n[i],
                 Alphabet3Di::VIRTUAL_CENTER.alpha,
                 Alphabet3Di::VIRTUAL_CENTER.beta,
                 Alphabet3Di::VIRTUAL_CENTER.d);
-        // Store virtual center in separate array
         virtualCenter[i] = virtCenter;
     }
 }
