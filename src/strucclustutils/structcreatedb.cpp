@@ -18,6 +18,9 @@
 #include "itoa.h"
 #include "MathUtil.h"
 
+#ifdef HAVE_MODERNPROST
+#include "ModernProst.h"
+#endif
 #ifdef HAVE_PROSTT5
 #include "ProstT5.h"
 #if !defined(__CYGWIN__) && !defined(__EMSCRIPTEN__) && !defined(__APPLE__)
@@ -30,6 +33,7 @@
 #endif
 
 #include <iostream>
+#include <memory>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -475,53 +479,230 @@ void reorderDbByIdOrder(
 }
 
 extern int createdb(int argc, const char **argv, const Command& command);
+#if defined(HAVE_PROSTT5) || defined(HAVE_MODERNPROST)
+static int createSequenceDb(LocalParameters &par, int argc, const char **argv, const Command &command,
+                            const MMseqsParameter *dropParam) {
+    for (size_t i = 0; i < command.params->size(); ++i) {
+        command.params->at(i)->wasSet = false;
+    }
+    par.shuffleDatabase = true;
+    par.PARAM_SHUFFLE.wasSet = true;
+    const int origGpu = par.gpu;
+    par.gpu = 0;
+    par.PARAM_GPU.wasSet = true;
+    par.maskMode = 0;
+    par.PARAM_MASK_RESIDUES.wasSet = true;
+    par.maskNrepeats = 0;
+    par.PARAM_MASK_N_REPEAT.wasSet = true;
+    std::vector<const char*> newArgv;
+    newArgv.reserve(argc + 1);
+    for (int i = 0; i < argc; ++i) {
+        const char* arg = argv[i];
+        if ((dropParam != NULL && strcmp(arg, dropParam->name) == 0)
+         || strcmp(arg, par.PARAM_GPU.name) == 0
+         || strcmp(arg, par.PARAM_MASK_RESIDUES.name) == 0
+         || strcmp(arg, par.PARAM_MASK_N_REPEAT.name) == 0) {
+            if (i + 1 < argc) {
+                ++i;
+            }
+            continue;
+        }
+        if (strcmp(arg, par.PARAM_SHUFFLE.name) == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                ++i;
+            }
+            continue;
+        }
+        newArgv.push_back(arg);
+    }
+    int newArgc = static_cast<int>(newArgv.size());
+    newArgv.push_back(NULL);
+    int status = createdb(newArgc, newArgv.data(), command);
+    fflush(stdout);
+    par.gpu = origGpu;
+    return status;
+}
+
+static void sortDbByIdOrder(LocalParameters &par, const std::string &db) {
+    DBReader<unsigned int> resultReader(db.c_str(), (db+".index").c_str(), par.threads, DBReader<unsigned int>::USE_INDEX|DBReader<unsigned int>::USE_DATA);
+    resultReader.open(DBReader<unsigned int>::NOSORT);
+    resultReader.readMmapedDataInMemory();
+    const std::pair<std::string, std::string> tempDb = Util::databaseNames(db + "_tmp");
+    DBWriter resultWriter(tempDb.first.c_str(), tempDb.second.c_str(), par.threads, par.compressed, resultReader.getDbtype());
+    resultWriter.open();
+    resultWriter.sortDatafileByIdOrder(resultReader);
+    resultWriter.close(true);
+    resultReader.close();
+    DBReader<unsigned int>::removeDb(db);
+    DBReader<unsigned int>::moveDb(tempDb.first, db);
+}
+#endif
+
 int structcreatedb(int argc, const char **argv, const Command& command) {
     LocalParameters& par = LocalParameters::getLocalInstance();
     par.parseParameters(argc, argv, command, false, 0, MMseqsParameter::COMMAND_COMMON);
     std::string outputName = par.filenames.back();
+    if (par.modernprostModel != "") {
+#ifdef HAVE_MODERNPROST
+        if (par.prostt5Model != "") {
+            Debug(Debug::ERROR) << "--modernprost-model and --prostt5-model are mutually exclusive\n";
+            return EXIT_FAILURE;
+        }
+        if (FileUtil::fileExists(par.modernprostModel.c_str()) == false) {
+            Debug(Debug::ERROR) << "Could not find ModernProst model " << par.modernprostModel << "\n";
+            return EXIT_FAILURE;
+        }
+        int mpStatus = createSequenceDb(par, argc, argv, command, &par.PARAM_MODERNPROST_MODEL);
+        if (mpStatus != EXIT_SUCCESS) {
+            return mpStatus;
+        }
+
+        DBReader<unsigned int> reader(outputName.c_str(), (outputName + ".index").c_str(),
+                                      par.threads, DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
+        reader.open(DBReader<unsigned int>::NOSORT);
+        reader.readMmapedDataInMemory();
+
+        std::string blosum;
+        for (size_t i = 0; i < par.substitutionMatrices.size(); i++) {
+            if (par.substitutionMatrices[i].name == "blosum62.out") {
+                std::string matrixData((const char *) par.substitutionMatrices[i].subMatData,
+                                       par.substitutionMatrices[i].subMatDataLen);
+                std::string matrixName = par.substitutionMatrices[i].name;
+                char * ser = BaseMatrix::serialize(matrixName, matrixData);
+                blosum.assign(ser);
+                free(ser);
+                break;
+            }
+        }
+        SubstitutionMatrix subMatAA(blosum.c_str(), 1.4, 0.0);
+        unsigned char aaBlock[32][25];
+        memset(aaBlock, 0, sizeof(aaBlock));
+        for (int a = 0; a < subMatAA.alphabetSize && a < 32; ++a) {
+            for (int b = 0; b < 20; ++b) {
+                float v = subMatAA.subMatrix[a][b] * 4.0f;
+                v = v < 0 ? v - 0.5f : v + 0.5f;
+                if (v < -128.0f) v = -128.0f;
+                if (v >  127.0f) v =  127.0f;
+                aaBlock[a][b] = (unsigned char) (signed char) (int) v;
+            }
+            aaBlock[a][20] = (unsigned char) a;
+            aaBlock[a][21] = (unsigned char) a;
+        }
+
+        const std::string ssDb    = outputName + "_ss";
+        const std::string ss12Db  = outputName + "_ss12";
+        const std::string aaTmp   = outputName + "_aaprof";
+        const int profType = Parameters::DBTYPE_HMM_PROFILE;
+        std::vector<std::string> devices;
+        if (par.gpu == 1) {
+            std::vector<std::string> gpuDevices = ModernProstModel::getGpuDevices();
+            for (size_t i = 0; i < gpuDevices.size(); i++) {
+                if (gpuDevices[i].find("CUDA") != std::string::npos) {
+                    devices.push_back(gpuDevices[i]);
+                }
+            }
+            if (devices.empty()) {
+                Debug(Debug::ERROR) << "No GPU devices found\n";
+                reader.close();
+                return EXIT_FAILURE;
+            }
+        }
+        std::unique_ptr<ModernProstModel> cpuModel;
+        if (par.gpu != 1) {
+            cpuModel.reset(new ModernProstModel(par.modernprostModel, "cpu"));
+        }
+        {
+            DBWriter wSs  (ssDb.c_str(),   (ssDb   + ".index").c_str(), par.threads, par.compressed, profType);
+            DBWriter wSs12(ss12Db.c_str(), (ss12Db + ".index").c_str(), par.threads, par.compressed, profType);
+            DBWriter wAA  (aaTmp.c_str(),  (aaTmp  + ".index").c_str(), par.threads, par.compressed, profType);
+            wSs.open(); wSs12.open(); wAA.open();
+            Debug::Progress progress(reader.getSize());
+            const int mpThreads = par.gpu == 1 ? (int) devices.size() : par.threads;
+#pragma omp parallel num_threads(mpThreads)
+            {
+                int thread_idx = 0;
+#ifdef OPENMP
+                thread_idx = omp_get_thread_num();
+#endif
+                std::unique_ptr<ModernProstModel> gpuModel;
+                if (par.gpu == 1) {
+                    gpuModel.reset(new ModernProstModel(par.modernprostModel, devices[thread_idx]));
+                }
+                ModernProst context(par.gpu == 1 ? *gpuModel : *cpuModel, 1);
+                std::vector<uint8_t> r3, r12, rAA;
+                const size_t blockSize = par.gpu == 1 ? (size_t) 32768
+                                                      : (size_t) std::max(1, par.modernprostBatch) * 8;
+                const size_t graphCacheBytes = par.gpu == 1 ? ((size_t) 8 << 30) : ((size_t) 1 << 30);
+                std::vector<std::string> blkSeq;
+                std::vector<unsigned int> blkKey;
+                std::vector<std::vector<uint8_t>> blk3, blk12;
+                ModernProstBatchPolicy pol;
+                pol.batch_size = std::max(1, par.modernprostBatch);
+#pragma omp for schedule(dynamic, 1)
+                for (size_t base = 0; base < reader.getSize(); base += blockSize) {
+                    const size_t hi = std::min(base + blockSize, reader.getSize());
+                    blkSeq.clear(); blkKey.clear();
+                    for (size_t i = base; i < hi; ++i) {
+                        blkKey.push_back(reader.getDbKey(i));
+                        blkSeq.emplace_back(reader.getData(i, thread_idx), reader.getSeqLen(i));
+                    }
+                    auto onDone = [&progress](size_t n) { for (size_t d = 0; d < n; ++d) progress.updateProgress(); };
+                    if (!context.predict_profiles_many(blkSeq, blk3, blk12, pol, onDone)) {
+                        Debug(Debug::ERROR) << "ModernProst inference failed near key " << blkKey[0] << "\n";
+                        EXIT(EXIT_FAILURE);
+                    }
+                    for (size_t k = 0; k < blkSeq.size(); ++k) {
+                        const unsigned int key = blkKey[k];
+                        const std::string & seq = blkSeq[k];
+                        const size_t length = seq.size();
+                        r3 = std::move(blk3[k]); r12 = std::move(blk12[k]);
+                        rAA.assign(length * 25, 0);
+                        for (size_t j = 0; j < length; ++j) {
+                            const int a = subMatAA.aa2num[(int)(unsigned char) seq[j]];
+                            memcpy(rAA.data() + j * 25, aaBlock[a < 32 ? a : 0], 25);
+                        }
+                        wSs.writeData((const char *) r3.data(),  r3.size(),  key, thread_idx);
+                        wSs12.writeData((const char *) r12.data(), r12.size(), key, thread_idx);
+                        wAA.writeData((const char *) rAA.data(), rAA.size(), key, thread_idx);
+                    }
+                    if (context.cache_bytes() > graphCacheBytes) {
+                        context.clear_cache();
+                    }
+                }
+            }
+            wSs.close(true); wSs12.close(true); wAA.close(true);
+        }
+        reader.close();
+        sortDbByIdOrder(par, ssDb);
+        sortDbByIdOrder(par, ss12Db);
+        sortDbByIdOrder(par, aaTmp);
+
+        const char *keepSuffixes[] = {".lookup", ".source"};
+        for (const char *suffix : keepSuffixes) {
+            if (FileUtil::fileExists((outputName + suffix).c_str())) {
+                FileUtil::move((outputName + suffix).c_str(), (aaTmp + "_keep" + suffix).c_str());
+            }
+        }
+        DBReader<unsigned int>::removeDb(outputName);
+        DBReader<unsigned int>::moveDb(aaTmp, outputName);
+        for (const char *suffix : keepSuffixes) {
+            if (FileUtil::fileExists((aaTmp + "_keep" + suffix).c_str())) {
+                FileUtil::move((aaTmp + "_keep" + suffix).c_str(), (outputName + suffix).c_str());
+            }
+        }
+        return EXIT_SUCCESS;
+#else
+        Debug(Debug::ERROR) << "Foldseek was compiled without ModernProst support (configure with -DENABLE_MODERNPROST=1)\n";
+        return EXIT_FAILURE;
+#endif
+    }
+
     if (par.prostt5Model != "") {
 #ifdef HAVE_PROSTT5
-        // reset set parameters
-        for (size_t i = 0; i < command.params->size(); ++i) {
-            command.params->at(i)->wasSet = false;
-        }
-        par.shuffleDatabase = true;
-        par.PARAM_SHUFFLE.wasSet = true;
-        int origGpu = par.gpu;
-        par.gpu = 0;
-        par.PARAM_GPU.wasSet = true;
-        par.maskMode = 0;
-        par.PARAM_MASK_RESIDUES.wasSet = true;
-        par.maskNrepeats = 0;
-        par.PARAM_MASK_N_REPEAT.wasSet = true;
-        std::vector<const char*> newArgv;
-        newArgv.reserve(argc + 1);
-        for (int i = 0; i < argc; ++i) {
-            const char* arg = argv[i];
-            if (strcmp(arg, par.PARAM_GPU.name) == 0
-             || strcmp(arg, par.PARAM_MASK_RESIDUES.name) == 0
-             || strcmp(arg, par.PARAM_MASK_N_REPEAT.name) == 0) {
-                if (i + 1 < argc) {
-                    ++i;
-                }
-                continue;
-            }
-            if (strcmp(arg, par.PARAM_SHUFFLE.name) == 0) {
-                if (i + 1 < argc && argv[i + 1][0] != '-') {
-                    ++i;
-                }
-                continue;
-            }
-            newArgv.push_back(arg);
-        }
-        int newArgc = static_cast<int>(newArgv.size());
-        newArgv.push_back(NULL);
-        int status = createdb(newArgc, newArgv.data(), command);
+        int status = createSequenceDb(par, argc, argv, command, NULL);
         if (status != EXIT_SUCCESS) {
             return status;
         }
-        fflush(stdout);
-        par.gpu = origGpu;
 
         std::vector<std::string> prefix = { "", "/model" };
         std::vector<std::string> suffix = { "", "/prostt5-f16.gguf" };
@@ -660,17 +841,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
         }
         reader.close();
 
-        DBReader<unsigned int> resultReader(ssDb.c_str(), (ssDb+".index").c_str(), par.threads, DBReader<unsigned int>::USE_INDEX|DBReader<unsigned int>::USE_DATA);
-        resultReader.open(DBReader<unsigned int>::NOSORT);
-        resultReader.readMmapedDataInMemory();
-        const std::pair<std::string, std::string> tempDb = Util::databaseNames(ssDb + "_tmp");
-        DBWriter resultWriter(tempDb.first.c_str(), tempDb.second.c_str(), par.threads, par.compressed, resultReader.getDbtype());
-        resultWriter.open();
-        resultWriter.sortDatafileByIdOrder(resultReader);
-        resultWriter.close(true);
-        resultReader.close();
-        DBReader<unsigned int>::removeDb(ssDb);
-        DBReader<unsigned int>::moveDb(tempDb.first, ssDb);
+        sortDbByIdOrder(par, ssDb);
 
         return EXIT_SUCCESS;
 #else
