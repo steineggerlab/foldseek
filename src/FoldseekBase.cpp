@@ -55,7 +55,10 @@ std::vector<Command> foldseekCommands = {
                 "foldseek createdb examples/ DB --file-include \"pdb.gz$\"\n"
                 "# Predict 3Di sequences from an amino acid FASTA file using ProstT5\n"
                 "foldseek databases ProstT5 weights tmp\n"
-                "foldseek createdb QUERY.fasta DB --prostt5-model weights\n\n",
+                "foldseek createdb QUERY.fasta DB --prostt5-model weights\n"
+                "# Predict 3Di and 12-state profiles from an amino acid FASTA file using ModernProst\n"
+                "foldseek databases ModernProst weights tmp\n"
+                "foldseek createdb QUERY.fasta DB --modernprost-model weights\n\n",
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",
                 "<i:directory|.tsv>|<i:PDB|mmCIF[.gz]|tar[.gz]|DB> ... <i:PDB|mmCIF[.gz]|tar|DB> <o:sequenceDB>",
                 CITATION_FOLDSEEK | CITATION_PROSTT5, {{"PDB|mmCIF[.gz]|stdin|tar[.gz]|DB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA | DbType::VARIADIC,
@@ -724,6 +727,14 @@ std::vector<DatabaseDownload> externalDownloads = {
                 "Protein language model to predict 3Di directly from sequence.",
                 "Heinzinger et al. Bilingual language model for protein sequence and structure. NAR Genomics and Bioinformatics, lqae150 (2024)",
                 "https://huggingface.co/Rostlab/ProstT5",
+                false, Parameters::DBTYPE_AMINO_ACIDS, structdatabases_sh, structdatabases_sh_len,
+                {}
+        },
+        {
+                "ModernProst",
+                "Protein language model to predict 3Di and 12-state profiles directly from sequence.",
+                "",
+                "",
                 false, Parameters::DBTYPE_AMINO_ACIDS, structdatabases_sh, structdatabases_sh_len,
                 {}
         },
