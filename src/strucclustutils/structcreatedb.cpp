@@ -558,7 +558,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             }
         }
 
-        LlamaInitGuard guard(par.verbosity > 3);
+        ProstT5InitGuard guard(par.verbosity > 3);
         std::vector<std::string> devices = ProstT5::getDevices();
         for (std::vector<std::string>::iterator it = devices.begin(); it != devices.end(); ++it) {
             Debug(Debug::INFO) << *it << "\n";
@@ -577,10 +577,11 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             }
         } else {
             for (size_t i = 0; i < devices.size(); i++) {
-                if (devices[i] == "Metal") {
+                if (ProstT5::isMetalDevice(devices[i])) {
                     par.gpu = 1;
+                    const std::string metal = devices[i];
                     devices.clear();
-                    devices.push_back("Metal");
+                    devices.push_back(metal);
                     break;
                 }
             }
