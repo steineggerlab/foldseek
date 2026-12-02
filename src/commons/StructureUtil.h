@@ -6,8 +6,11 @@
 #include "LocalParameters.h"
 #include "BaseMatrix.h"
 #include "structureto12st.h"
+#include "Sequence.h"
 
 #include <vector>
+#include "Debug.h"
+#include <algorithm>
 
 class StructureUtil {
 public:
@@ -21,14 +24,29 @@ public:
     // neighbor found", so they encode the same lack-of-contact signal.
     // Masking the 12st character to 'X' at these positions removes the
     // redundancy.
+    static inline bool isRedundant12StPosition(char c3Di, char c12St) {
+        return (c3Di == 'D' || c3Di == 'V' || c3Di == 'P') && (c12St == 'G' || c12St == 'H' || c12St == 'I');
+    }
+
     static inline void mask12StSeqs(char *seq3Di, char *seq12St, size_t len, bool isQuery) {
         if (!isQuery) { // only mask the query sequence
             return;
         }
         for (size_t i = 0; i < len; i++) {
-            if ((seq3Di[i] == 'D' || seq3Di[i] == 'V' || seq3Di[i] == 'P') &&
-                (seq12St[i] == 'G' || seq12St[i] == 'H' || seq12St[i] == 'I')) {
+            if (isRedundant12StPosition(seq3Di[i], seq12St[i])) {
                 seq12St[i] = 'X';
+            }
+        }
+    }
+
+    static inline void mask12StProfile(const Sequence &q3Di, Sequence &q12St) {
+        const int L = std::min(q3Di.L, q12St.L);
+        const int alph = q12St.subMat->alphabetSize;
+        for (int i = 0; i < L; i++) {
+            if (isRedundant12StPosition(q3Di.subMat->num2aa[q3Di.numSequence[i]], q12St.subMat->num2aa[q12St.numSequence[i]])) {
+                for (int a = 0; a < alph; a++) {
+                    q12St.profile_for_alignment[(size_t) a * q12St.L + i] = 0;
+                }
             }
         }
     }
@@ -47,6 +65,11 @@ public:
         }
         for (size_t i = 0; i < len; ++i) {
             unsigned char val = static_cast<unsigned char>(src[i]);
+            if (val == Alphabet12St::PACKED_X) {
+                seq3di[i] = 'X';
+                seq12st[i] = 'X';
+                continue;
+            }
             unsigned char state3di = static_cast<unsigned char>(val / Alphabet12St::STATE_CNT);
             unsigned char state12st = static_cast<unsigned char>(val % Alphabet12St::STATE_CNT);
             seq3di[i] = subMat3Di.num2aa[state3di];

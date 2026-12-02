@@ -27,13 +27,15 @@ while [ "$STEP" -lt "$NUM_IT" ]; do
             PARAM="UNGAPPEDPREFILTER_PAR_$STEP"
             eval TMP="\$$PARAM"
         fi
+        PREF_OUT="$TMP_PATH/pref_tmp_${STEP}"
         if [ $STEP -eq 0 ]; then
-            # shellcheck disable=SC2086
-            $RUNNER "$MMSEQS" $TOOL "${QUERYDB}_ss" "${TARGET_PREFILTER}${INDEXEXT}" "$TMP_PATH/pref_${STEP}" ${TMP} \
-                || fail "Prefilter died"
+            PREF_OUT="$TMP_PATH/pref_${STEP}"
+        fi
+        if [ "$PREFMODE" = "EXHAUSTIVE" ]; then
+            fake_pref "${QUERYDB}_ss" "${TARGET_PREFILTER}" "${PREF_OUT}"
         else
             # shellcheck disable=SC2086
-            $RUNNER "$MMSEQS" $TOOL "${QUERYDB}_ss" "${TARGET_PREFILTER}${INDEXEXT}" "$TMP_PATH/pref_tmp_${STEP}" ${TMP} \
+            $RUNNER "$MMSEQS" $TOOL "${QUERYDB}_ss" "${TARGET_PREFILTER}${INDEXEXT}" "${PREF_OUT}" ${TMP} \
                 || fail "Prefilter died"
         fi
         touch "$TMP_PATH/pref_tmp_${STEP}.done"

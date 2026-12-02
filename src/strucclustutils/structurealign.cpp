@@ -102,13 +102,7 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
 
     const int32_t rawSmithWatermanScore = static_cast<int32_t>(align.score1);
     int32_t score;
-    // Profile queries used to skip the reverse-score null correction. Sequence::reverse()
-    // handles DBTYPE_HMM_PROFILE (profile_score, profile_index, profile_for_alignment,
-    // numSequence) and ssw_init() memcpy's the alignment profiles, so the forward object
-    // is unaffected by reversing the query afterwards. Without the correction a profile
-    // query's null distribution is ~4x hotter than a sequence query's.
-    const bool useReverseScoreForThisQuery = useReverseScore;
-    if (useReverseScoreForThisQuery) {
+    if (useReverseScore) {
         StructureSmithWaterman::s_align revAlign;
         revAlign = reverseStructureSmithWaterman.alignScoreEndPos<StructureSmithWaterman::PROFILE>(tSeqAA.numSequence, tSeq3Di.numSequence,
                                                                       targetSeqLen, par.gapOpen.values.aminoacid(),
@@ -173,8 +167,7 @@ int alignStructure(StructureSmithWaterman & structureSmithWaterman,
     }
     align.score1 = score;
     res = Matcher::result_t(tSeqAA.getDbKey(), align.score1, align.qCov, align.tCov, seqId, align.evalue, alnLength,
-                            align.qStartPos1, align.qEndPos1, querySeqLen, align.dbStartPos1, align.dbEndPos1, targetSeqLen,
-                            rawSmithWatermanScore, -1, -1, -1, backtrace);
+                            align.qStartPos1, align.qEndPos1, querySeqLen, align.dbStartPos1, align.dbEndPos1, targetSeqLen, backtrace);
     return 0;
 }
 
@@ -496,11 +489,23 @@ int structurealign(int argc, const char **argv, const Command& command) {
                     }
                 } else if (use12StScoring || use12StEvalue) {
                     unsigned int query12StId = q12StDbr->sequenceReader->getId(queryKey);
+                    if (query12StId == UINT_MAX) {
+                        Debug(Debug::ERROR) << "Query " << queryKey << " is missing in the _ss12 database\n";
+                        EXIT(EXIT_FAILURE);
+                    }
                     char *querySeq12St = q12StDbr->sequenceReader->getData(query12StId, thread_idx);
                     qSeq12St->mapSequence(id, queryKey, querySeq12St, querySeqLen);
+                    if (qSeq12St->L != static_cast<int>(querySeqLen)) {
+                        Debug(Debug::ERROR) << "Query " << queryKey << " has a different length in the _ss12 database\n";
+                        EXIT(EXIT_FAILURE);
+                    }
                 }
                 qSeq3Di.mapSequence(id, queryKey, querySeq3Di21, querySeqLen);
                 qSeqAA.mapSequence(id, queryKey, querySeqAA, querySeqLen);
+                if (!query3Di12St && use12StScoring && query12StProfileLayout
+                    && Parameters::isEqualDbtype(q3DiDbr->getDbtype(), Parameters::DBTYPE_HMM_PROFILE)) {
+                    StructureUtil::mask12StProfile(qSeq3Di, *qSeq12St);
+                }
                 if(needCalpha){
                     size_t qId = qcadbr->sequenceReader->getId(queryKey);
                     char *qcadata = qcadbr->sequenceReader->getData(qId, thread_idx);
@@ -531,15 +536,7 @@ int structurealign(int argc, const char **argv, const Command& command) {
                 structureSmithWaterman.ssw_init(&qSeqAA, &qSeq3Di, tinySubMatAA, tinySubMat3Di, &subMatAA,
                                                use12StScoring ? qSeq12St.get() : NULL, use12StScoring ? tinySubMat12St : NULL,
                                                use12StScoring ? static_cast<const BaseMatrix *>(subMat12St) : NULL);
-                if (use12StScoring && structureSmithWaterman.isProfileSearch()) {
-                    TRACE_STRUCTURE("[trace] after ssw_init qKey=%u profileSearch=%d qLen=%d q12Len=%d\n",
-                                    static_cast<unsigned int>(queryKey),
-                                    structureSmithWaterman.isProfileSearch() ? 1 : 0,
-                                    qSeq3Di.L,
-                                    qSeq12St ? qSeq12St->L : -1);
-                }
-                const bool useReverseScoreForThisQuery = par.useReverseScore;
-                if (useReverseScoreForThisQuery) {
+                if (par.useReverseScore) {
                     qSeq3Di.reverse();
                     qSeqAA.reverse();
                     if (use12StScoring) {
@@ -672,7 +669,7 @@ int structurealign(int argc, const char **argv, const Command& command) {
             }
             const bool addRawScoreColumns = par.useReverseScore && par.addBacktrace;
             for (size_t result = 0; result < alignmentResult.size(); result++) {
-                size_t len = Matcher::resultToBuffer(buffer, alignmentResult[result], par.addBacktrace, true, addRawScoreColumns);
+                size_t len = Matcher::resultToBuffer(buffer, alignmentResult[result], par.addBacktrace);
                 resultBuffer.append(buffer, len);
             }
             dbw.writeData(resultBuffer.c_str(), resultBuffer.length(), queryKey, thread_idx);
