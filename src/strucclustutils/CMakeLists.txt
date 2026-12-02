@@ -20,6 +20,9 @@ set(strucclustutils_source_files
         strucclustutils/expandmultimer.cpp
         strucclustutils/makepaddeddb.cpp
         strucclustutils/result2structprofile.cpp
+        strucclustutils/add12st.cpp
+        strucclustutils/StructureProfileUtils.cpp
+        strucclustutils/StructureProfileUtils.h
         strucclustutils/createstructsubdb.cpp
         strucclustutils/createstructinterfacedb.cpp
         strucclustutils/createinterfacedb.cpp
