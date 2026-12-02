@@ -4,6 +4,7 @@
 
 #ifndef FOLDSEEK_EVALUENEURALNET_H
 #define FOLDSEEK_EVALUENEURALNET_H
+#include <algorithm>
 #include <cmath>
 #include <vector>
 #include "kerasify/keras_model.h"
@@ -14,93 +15,44 @@ class Sequence;
 
 class EvalueNeuralNet {
 private:
-    static constexpr double WINDOWED_EVALUE_CORR_EXPONENT = 0.8559494682342873;
-    static constexpr double WINDOWED_EVALUE_CORR_SCALE = 0.13415799519899208;
-    static constexpr double LEGACY_EVALUE_CORR_EXPONENT = 0.32;
-    // Power-only ("slope-only") calibration of the 3-channel (AA+3Di+12st) raw e-values on
-    // the SCOP fold-level FP curve, matching the legacy (non-12st) convention E_corr = E_raw^b
-    // with no multiplier (scale = 1). Exponent is the log-log slope through the origin, fit
-    // over reported E_raw > 1e-4 (below that the null has essentially no observed FPs).
-    static constexpr double LEGACY_12ST_EVALUE_CORR_EXPONENT = 0.32;
-    static constexpr double LEGACY_12ST_EVALUE_CORR_SCALE = 1.0;
-    static constexpr double WINDOWED_PRED_SLOPE = 0.5142189860343933;
-    static constexpr double WINDOWED_PRED_INTERCEPT = 35.95916748046875;
-    static constexpr double WINDOWED_MIN_LAMBDA = 9.999999747378752e-05;
-    static constexpr float WINDOWED_PROFILE_BIT_FACTOR = 8.0f;
-    static constexpr int LEGACY_12ST_FEATURE_SIZE = 35;
-    // Bit scaling used to invert profile scores back to probabilities when a mode-2 query is a
-    // profile (same scale the windowed model uses for result2profile PSSMs).
-    static constexpr float LEGACY_12ST_PROFILE_BIT_FACTOR = 8.0f;
-    // Normalization stats for the 3-channel (AA+3Di+12st) training labels
-    // (proteomes_mulambda_rev0_100k_with12st.csv). These MUST match the mean/std
-    // that normalize_y() printed for the exact model embedded in evalue_12st_nn.kerasify;
-    // they un-normalize the network's output at predictMuLambdaLegacy12St().
-    static constexpr double LEGACY_12ST_LAMBDA_MEAN = 0.11640312522649765;
-    static constexpr double LEGACY_12ST_LAMBDA_STD = 0.06127968430519104;
-    static constexpr double LEGACY_12ST_MU_MEAN = 36.93449401855469;
-    static constexpr double LEGACY_12ST_MU_STD = 8.667202949523926;
+    static constexpr double EVALUE_12ST_CORR_SCALE = 0.1357792528025477;
+    static constexpr double EVALUE_12ST_LENGTH_REF = 150.0;
+    static constexpr double EVALUE_12ST_LENGTH_C1 = -1.8318504160819078;
+    static constexpr double EVALUE_12ST_LENGTH_C2 = 0.45780993271377185;
+    static constexpr double EVALUE_12ST_LENGTH_MIN = 60.0;
+    static constexpr double EVALUE_12ST_LENGTH_MAX = 400.0;
+    static constexpr int EVALUE_12ST_FEATURE_SIZE = 35;
+    static constexpr float EVALUE_12ST_PROFILE_BIT_FACTOR = 8.0f;
+    static constexpr double EVALUE_12ST_LAMBDA_MEAN = 0.05809067;
+    static constexpr double EVALUE_12ST_LAMBDA_STD = 0.03113629892;
+    static constexpr double EVALUE_12ST_MU_MEAN = 7.340611654;
+    static constexpr double EVALUE_12ST_MU_STD = 7.853373165;
+    static constexpr double EVALUE_12ST_MIN_LAMBDA = 1e-4;
     BaseMatrix *subMat;
     double logDbResidueCount;
     double logDbSequenceCount;
+    double lengthFactorRef;
     int mode;
-    // When true, a profile query's composition for the mode-2 features is recovered from the
-    // profile scores; when false (default) the profile's center/query sequence is counted.
     bool recoverProfileComposition;
+    const BaseMatrix *subMat12St;
     KerasModel encoder;
     Tensor in;
     Tensor out;
-    KerasModel windowedEncoder;
-    Tensor windowedIn;
-    Tensor windowedOut;
 
-    std::vector<int> stateToWindowedIndex;
-    std::vector<float> windowedBackground;
-
-    static float softplus(float x);
-    int predictedAlignmentLength(double score) const;
-    void fillLegacy12StComposition(float *dst, const Sequence &seq, const char *alphabet, int alphabetSize) const;
-    std::pair<double, double> predictMuLambdaLegacy12St(const Sequence &seq3Di, const Sequence &seq12St);
-    void fillWindowedComposition(float *dst, const unsigned char *seq, unsigned int seqLen, int end1Based, int spanLen) const;
-    void fillWindowedComposition(float *dst, const Sequence &seq, int end1Based, int spanLen) const;
-    std::pair<double, double> predictMuLambdaWindowed(const unsigned char *querySeq,
-                                                      unsigned int queryLen,
-                                                      int queryEnd1Based,
-                                                      const unsigned char *targetSeq,
-                                                      unsigned int targetLen,
-                                                      int targetEnd1Based,
-                                                      double score);
-    std::pair<double, double> predictMuLambdaWindowed(const Sequence &querySeq,
-                                                      int queryEnd1Based,
-                                                      const Sequence &targetSeq,
-                                                      int targetEnd1Based,
-                                                      double score);
+    void fill12StComposition(float *dst, const Sequence &seq, const char *alphabet, int alphabetSize, const BaseMatrix *backgroundMat) const;
 public:
 
     EvalueNeuralNet(size_t dbResidueCount,
                     size_t dbSequenceCount,
                     BaseMatrix* subMat,
-                    int mode = LocalParameters::EVALUE_NN_MODE_LEGACY,
-                    bool legacyUses12St = false,
-                    bool recoverProfileComposition = false);
+                    int mode = LocalParameters::EVALUE_NN_MODE_3DI,
+                    bool recoverProfileComposition = false,
+                    const BaseMatrix *subMat12St = NULL);
 
     std::pair<double, double> predictMuLambda(const unsigned char * seq, unsigned int L);
-    std::pair<double, double> predictMuLambda(const Sequence &seq);
-    std::pair<double, double> predictMuLambda(const Sequence &seq3Di, const Sequence &seq12St);
-    std::pair<double, double> predictMuLambda(const unsigned char *querySeq,
-                                              unsigned int queryLen,
-                                              int queryEnd1Based,
-                                              const unsigned char *targetSeq,
-                                              unsigned int targetLen,
-                                              int targetEnd1Based,
-                                              double score);
-    std::pair<double, double> predictMuLambda(const Sequence &querySeq,
-                                              int queryEnd1Based,
-                                              const Sequence &targetSeq,
-                                              int targetEnd1Based,
-                                              double score);
-    bool usesWindowedModel() const { return mode == LocalParameters::EVALUE_NN_MODE_WINDOW; }
-    bool usesLegacy12StModel() const { return mode == LocalParameters::EVALUE_NN_MODE_LEGACY_12ST; }
-    double activeLogDbCount() const { return usesWindowedModel() ? logDbSequenceCount : logDbResidueCount; }
+    std::pair<double, double> predictMuLambda12St(const Sequence &seq3Di, const Sequence &seq12St);
+    bool uses12StModel() const { return mode == LocalParameters::EVALUE_NN_MODE_3DI_12ST; }
+    double activeLogDbCount() const { return uses12StModel() ? logDbSequenceCount : logDbResidueCount; }
 
     double computePvalue(double score, double lambda_, double mu) {
         double h = lambda_ * (score - mu);
@@ -116,18 +68,22 @@ public:
     double computeEvalue(double score, double lambda_, double mu){
         return exp(computePvalue(score, lambda_, mu) + activeLogDbCount());
     }
-    
-    double computeEvalueCorr(double score, double lambda_, double mu){
-	double logPVal = computePvalue(score, lambda_, mu);    
-	double dbSizeTimesLogPVal = logPVal + activeLogDbCount();
-	double evalue = exp(dbSizeTimesLogPVal);
-        if (usesWindowedModel()) {
-            return WINDOWED_EVALUE_CORR_SCALE * pow(evalue, WINDOWED_EVALUE_CORR_EXPONENT);
+
+    double computeEvalueCorr(double score, double lambda_, double mu,
+                             unsigned int queryLen, unsigned int targetLen,
+                             const std::pair<double, double> *targetMuLambda = NULL){
+        double logPVal = computePvalue(score, lambda_, mu);
+        if (uses12StModel() && targetMuLambda != NULL) {
+            logPVal = 0.5 * (logPVal + computePvalue(score, targetMuLambda->first, targetMuLambda->second));
         }
-        if (usesLegacy12StModel()) {
-            return LEGACY_12ST_EVALUE_CORR_SCALE * pow(evalue, LEGACY_12ST_EVALUE_CORR_EXPONENT);
+        double dbSizeTimesLogPVal = logPVal + activeLogDbCount();
+        double evalue = exp(dbSizeTimesLogPVal);
+        if (uses12StModel()) {
+            double u = log(std::min(std::max(static_cast<double>(std::min(queryLen, targetLen)), static_cast<double>(EVALUE_12ST_LENGTH_MIN)), static_cast<double>(EVALUE_12ST_LENGTH_MAX)));
+            double logLengthFactor = (EVALUE_12ST_LENGTH_C2 * u + EVALUE_12ST_LENGTH_C1) * u - lengthFactorRef;
+            return EVALUE_12ST_CORR_SCALE * evalue * exp(logLengthFactor);
         }
-	double corrEvalue = pow(evalue, LEGACY_EVALUE_CORR_EXPONENT);
+        double corrEvalue = pow(evalue, 0.32);
         return corrEvalue;
     }
 };

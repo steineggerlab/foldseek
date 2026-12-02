@@ -172,6 +172,12 @@ int structuresearch(int argc, const char **argv, const Command &command) {
             program = tmpDir + "/structureiterativesearch.sh";
             FileUtil::writeFile(program, structureiterativesearch_sh, structureiterativesearch_sh_len);
         }
+        // the profiles built from a structure query have its own sequence at their center; a profile query (e.g. ModernProst)
+        // has a predicted one, so only its 12-state e-value composition is recovered from the profile scores
+        if (par.PARAM_EVALUE_12ST_PROFILE_COMP.wasSet == false
+            && Parameters::isEqualDbtype(FileUtil::parseDbType(query.c_str()), Parameters::DBTYPE_HMM_PROFILE) == false) {
+            par.evalue12StProfileComp = 0;
+        }
         for (int i = 0; i < par.numIterations; i++) {
             if (i == (par.numIterations - 1)) {
                 par.evalThr = originalEval;

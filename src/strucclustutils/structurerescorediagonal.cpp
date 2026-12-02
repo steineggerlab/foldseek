@@ -55,7 +55,8 @@ static DistanceCalculator::LocalAlignment ungappedAlignment(const T *seq3Di1,
 Matcher::result_t ungappedAlignStructure(Sequence & qSeqAA, Sequence & qSeq3Di, Sequence & qRevSeqAA, Sequence & qRevSeq3Di,
                                          Sequence & tSeqAA, Sequence & tSeq3Di, int diagonal, SubstitutionMatrix & subAAMat,
                                          SubstitutionMatrix & sub3DiMat, EvalueNeuralNet & evaluer,
-                                         std::pair<double, double> queryMuLambda, std::string & backtrace, Parameters & par) {
+                                         std::pair<double, double> queryMuLambda, const std::pair<double, double> *targetMuLambda,
+                                         std::string & backtrace, Parameters & par) {
     DistanceCalculator::LocalAlignment res;
     float seqId = 0.0;
     int32_t score = 0;
@@ -125,13 +126,7 @@ Matcher::result_t ungappedAlignStructure(Sequence & qSeqAA, Sequence & qSeq3Di, 
         dbStartPos = res.startPos + distanceToDiagonal;
         dbEndPos = res.endPos + distanceToDiagonal;
     }
-    std::pair<double, double> muLambda = queryMuLambda;
-    if (evaluer.usesWindowedModel()) {
-        muLambda = evaluer.predictMuLambda(qSeq3Di, qEndPos + 1,
-                                           tSeq3Di, dbEndPos + 1,
-                                           score);
-    }
-    double evalue = evaluer.computeEvalueCorr(score, muLambda.first, muLambda.second);
+    double evalue = evaluer.computeEvalueCorr(score, queryMuLambda.first, queryMuLambda.second, qSeqAA.L, tSeqAA.L, targetMuLambda);
     unsigned int alnLength = Matcher::computeAlnLength(qStartPos, qEndPos, dbStartPos, dbEndPos);
     if (par.addBacktrace) {
         backtrace.append(alnLength, 'M');
@@ -192,9 +187,16 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
     }
     bool queryHas12St = query3Di12St || (q12StDbr != NULL);
     bool use12StScoring = par.useAuxScoring && queryHas12St && target3Di12St;
-    bool use12StEvalue = par.evalueNNMode == LocalParameters::EVALUE_NN_MODE_LEGACY_12ST;
+    const int evalueNNMode = (par.evalueNNMode == LocalParameters::EVALUE_NN_MODE_AUTO)
+        ? (use12StScoring ? LocalParameters::EVALUE_NN_MODE_3DI_12ST : LocalParameters::EVALUE_NN_MODE_3DI)
+        : par.evalueNNMode;
+    bool use12StEvalue = evalueNNMode == LocalParameters::EVALUE_NN_MODE_3DI_12ST;
     if (use12StEvalue && !queryHas12St) {
         Debug(Debug::ERROR) << "--evalue-nn-mode 2 requires a query 12-state alphabet in the packed _ss DB or a _ss12 DB\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (use12StEvalue && !target3Di12St) {
+        Debug(Debug::ERROR) << "--evalue-nn-mode 2 requires a target 12-state alphabet in the packed _ss DB\n";
         EXIT(EXIT_FAILURE);
     }
 
@@ -308,9 +310,9 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
         EvalueNeuralNet evaluer(tAADbr->sequenceReader->getAminoAcidDBSize(),
                                 tAADbr->sequenceReader->getSize(),
                                 &subMat3Di,
-                                par.evalueNNMode,
-                                use12StScoring,
-                                par.evalue12StProfileComp != 0);
+                                evalueNNMode,
+                                par.evalue12StProfileComp != 0,
+                                subMat12St);
         std::vector<Matcher::result_t> alignmentResult;
         StructureSmithWaterman structureSmithWaterman(par.maxSeqLen, subMat3Di.alphabetSize, par.compBiasCorrection, par.compBiasCorrectionScale, NULL, NULL);
         StructureSmithWaterman reverseStructureSmithWaterman(par.maxSeqLen, subMat3Di.alphabetSize, par.compBiasCorrection, par.compBiasCorrectionScale, NULL, NULL);
@@ -322,9 +324,11 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
         Sequence tSeqAA(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, (const BaseMatrix *) &subMatAA, 0, false, par.compBiasCorrection);
         Sequence tSeq3Di(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, (const BaseMatrix *) &subMat3Di, 0, false, par.compBiasCorrection);
         std::unique_ptr<Sequence> qSeq12St;
+        std::unique_ptr<Sequence> qSeq12StUnmasked;
         std::unique_ptr<Sequence> tSeq12St;
         std::vector<char> qSeq3Di21Buf;
         std::vector<char> qSeq12StBuf;
+        std::vector<char> qSeq12StUnmaskedBuf;
         std::vector<char> tSeq3Di21Buf;
         std::vector<char> tSeq12StBuf;
         if (queryHas12St) {
@@ -337,11 +341,15 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
                     : static_cast<const BaseMatrix *>(subMat12St);
                 qSeq12St.reset(new Sequence(par.maxSeqLen, q12StDbtype, q12StMat, 0, false, par.compBiasCorrection));
             }
+            if (use12StEvalue && query3Di12St) {
+                qSeq12StUnmaskedBuf.reserve(par.maxSeqLen);
+                qSeq12StUnmasked.reset(new Sequence(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, subMat12St, 0, false, par.compBiasCorrection));
+            }
         }
         if (target3Di12St) {
             tSeq3Di21Buf.reserve(par.maxSeqLen);
             tSeq12StBuf.reserve(par.maxSeqLen);
-            if (use12StScoring) {
+            if (use12StScoring || use12StEvalue) {
                 tSeq12St.reset(new Sequence(par.maxSeqLen, Parameters::DBTYPE_AMINO_ACIDS, (const BaseMatrix *) subMat12St, 0, false, par.compBiasCorrection));
             }
         }
@@ -377,8 +385,17 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
 
                 unsigned int querySeqLen = qdbr3Di.sequenceReader->getSeqLen(queryId);
                 const char *querySeq3Di21 = querySeq3Di;
+                Sequence *qSeq12StForEvalue = qSeq12St.get();
                 if (query3Di12St) {
-                    StructureUtil::split3Di12St(querySeq3Di, querySeqLen, qSeq3Di21Buf, qSeq12StBuf, subMat3Di, *subMat12St, true);
+                    if (qSeq12StUnmasked) {
+                        StructureUtil::split3Di12St(querySeq3Di, querySeqLen, qSeq3Di21Buf, qSeq12StUnmaskedBuf, subMat3Di, *subMat12St, false);
+                        qSeq12StUnmasked->mapSequence(id, queryKey, qSeq12StUnmaskedBuf.data(), querySeqLen);
+                        qSeq12StForEvalue = qSeq12StUnmasked.get();
+                        qSeq12StBuf.assign(qSeq12StUnmaskedBuf.begin(), qSeq12StUnmaskedBuf.begin() + querySeqLen);
+                        StructureUtil::mask12StSeqs(qSeq3Di21Buf.data(), qSeq12StBuf.data(), querySeqLen, true);
+                    } else {
+                        StructureUtil::split3Di12St(querySeq3Di, querySeqLen, qSeq3Di21Buf, qSeq12StBuf, subMat3Di, *subMat12St, true);
+                    }
                     querySeq3Di21 = qSeq3Di21Buf.data();
                     if (use12StScoring || use12StEvalue) {
                         qSeq12St->mapSequence(id, queryKey, qSeq12StBuf.data(), querySeqLen);
@@ -417,12 +434,9 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
                 }
                 qRevSeq3Di.mapSequence(id, queryKey, querySeq3Di21, querySeqLen);
                 qRevSeqAA.mapSequence(id, queryKey, querySeqAA, querySeqLen);
-                std::pair<double, double> muLambda = std::make_pair(0.0, 0.0);
-                if (!evaluer.usesWindowedModel()) {
-                    muLambda = evaluer.usesLegacy12StModel()
-                        ? evaluer.predictMuLambda(qSeq3Di, *qSeq12St)
-                        : evaluer.predictMuLambda(qSeq3Di);
-                }
+                std::pair<double, double> muLambda = evaluer.uses12StModel()
+                    ? evaluer.predictMuLambda12St(qSeq3Di, *qSeq12StForEvalue)
+                    : evaluer.predictMuLambda(qSeq3Di.numSequence, qSeq3Di.L);
                 structureSmithWaterman.ssw_init(&qSeqAA, &qSeq3Di, tinySubMatAA, tinySubMat3Di, &subMatAA,
                                                use12StScoring ? qSeq12St.get() : NULL, use12StScoring ? tinySubMat12St : NULL,
                                                use12StScoring ? static_cast<const BaseMatrix *>(subMat12St) : NULL);
@@ -451,7 +465,7 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
                     if (target3Di12St) {
                         StructureUtil::split3Di12St(targetSeq3Di, targetSeqLen, tSeq3Di21Buf, tSeq12StBuf, subMat3Di, *subMat12St);
                         targetSeq3Di21 = tSeq3Di21Buf.data();
-                        if (use12StScoring) {
+                        if (use12StScoring || use12StEvalue) {
                             tSeq12St->mapSequence(targetId, dbKey, tSeq12StBuf.data(), targetSeqLen);
                         }
                     }
@@ -461,7 +475,13 @@ int structureungappedalign(int argc, const char **argv, const Command& command) 
                         rejected++;
                         continue;
                     }
-                    Matcher::result_t res = ungappedAlignStructure(qSeqAA, qSeq3Di, qRevSeqAA, qRevSeq3Di, tSeqAA, tSeq3Di, static_cast<short>(prefHit.diagonal), subMatAA, subMat3Di, evaluer, muLambda, backtrace, par);
+                    std::pair<double, double> targetMuLambda;
+                    const std::pair<double, double> *targetMuLambdaPtr = NULL;
+                    if (evaluer.uses12StModel() && tSeq12St) {
+                        targetMuLambda = evaluer.predictMuLambda12St(tSeq3Di, *tSeq12St);
+                        targetMuLambdaPtr = &targetMuLambda;
+                    }
+                    Matcher::result_t res = ungappedAlignStructure(qSeqAA, qSeq3Di, qRevSeqAA, qRevSeq3Di, tSeqAA, tSeq3Di, static_cast<short>(prefHit.diagonal), subMatAA, subMat3Di, evaluer, muLambda, targetMuLambdaPtr, backtrace, par);
 
                     if(res.dbKey == UINT_MAX){
                         rejected++;
