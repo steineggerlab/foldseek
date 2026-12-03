@@ -111,6 +111,8 @@ if(ENABLE_PROSTT5)
         set(GGML_CUDA ON)
         set(GGML_CUDA_GRAPHS ON)
         set(GGML_CUDA_NO_VMM ON)
+        # ProstT5 does not use ggml_flash_attn_ext; stub out the FlashAttention kernels to cut CUDA build time
+        set(GGML_CUDA_FA OFF)
     endif()
     if (APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         set(GGML_METAL OFF)
