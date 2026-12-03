@@ -105,6 +105,9 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
     {
         const int i = gguf_find_key(gguf, "modernprost.attn_layer_types");
         if (i < 0) fail("ModernProst: missing attn_layer_types");
+        if (gguf_get_arr_type(gguf, i) != GGUF_TYPE_INT32 || gguf_get_arr_n(gguf, i) != hp.n_layer) {
+            fail("ModernProst: attn_layer_types must hold one int32 per layer");
+        }
         const int32_t * d = (const int32_t *) gguf_get_arr_data(gguf, i);
         hp.layer_is_sliding.assign(d, d + gguf_get_arr_n(gguf, i));
     }
@@ -134,6 +137,10 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
     for (int i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gguf, i);
         ggml_tensor * src  = ggml_get_tensor(meta, name);
+        // the loader and the weight folding below read F32 and F16 only
+        if (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16) {
+            fail(std::string("ModernProst: tensor ") + name + " has type " + ggml_type_name(src->type) + ", only F32 and F16 models are supported");
+        }
         const ggml_type t  = (upcast && src->type == GGML_TYPE_F16) ? GGML_TYPE_F32 : src->type;
         ggml_tensor * dst  = ggml_new_tensor(ctx_w, t, GGML_MAX_DIMS, src->ne);
         ggml_set_name(dst, name);
@@ -173,6 +180,9 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
     final_norm = need(ctx_w, "final_norm.weight");
     head_3di   = need(ctx_w, "head_3di.weight");
     head_12st  = need(ctx_w, "head_12st.weight");
+    if (head_3di->ne[0] != (int64_t) hp.n_embd || head_3di->ne[1] != 20 || head_12st->ne[0] != (int64_t) hp.n_embd || head_12st->ne[1] != 12) {
+        fail("ModernProst: the output heads must predict 20 3Di and 12 12-state states");
+    }
     layers.resize(hp.n_layer);
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const std::string b = "blk." + std::to_string(il) + ".";
