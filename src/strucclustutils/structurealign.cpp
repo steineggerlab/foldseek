@@ -418,7 +418,9 @@ int structurealign(int argc, const char **argv, const Command& command) {
     bool db1CaExist = FileUtil::fileExists((par.db1 + "_ca.dbtype").c_str());
     bool db2CaExist = FileUtil::fileExists((par.db2 + "_ca.dbtype").c_str());
     if(Parameters::isEqualDbtype(tAADbr.getDbtype(), Parameters::DBTYPE_INDEX_DB)){
-        db2CaExist = true;
+        // an index holds the C-alpha coordinates unless it was built with --index-exclude 2
+        const unsigned int caKey = alignmentIsExtended ? LocalParameters::INDEX_DB_CA_KEY_DB2 : LocalParameters::INDEX_DB_CA_KEY_DB1;
+        db2CaExist = tAADbr.index != NULL && tAADbr.index->getId(caKey) != DB_ENTRY_NOT_FOUND;
     }
     if(par.sortByStructureBits) {
         bool disableStructureBits = false;
