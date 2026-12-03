@@ -2,6 +2,7 @@
 #define STRUCTURE_UTIL_H
 
 #include "Util.h"
+#include "FileUtil.h"
 #include "PrefilteringIndexReader.h"
 #include "LocalParameters.h"
 #include "BaseMatrix.h"
@@ -17,6 +18,35 @@ public:
     static bool is3Di12StDb(int dbtype) {
         return (DBReader<unsigned int>::getExtendedDbtype(dbtype)
                 & Parameters::DBTYPE_EXTENDED_AUX_SEQ) != 0;
+    }
+
+    // A structure DB packs the 12-state alphabet into _ss; a profile query (e.g. ModernProst) may keep it in _ss12.
+    // Without a _ss DB to look at, assume it is there.
+    static bool has12St(const std::string &db, bool allowSs12) {
+        const std::string ss = db + "_ss";
+        if (FileUtil::fileExists((ss + ".dbtype").c_str()) == false) {
+            return true;
+        }
+        return is3Di12StDb(FileUtil::parseDbType(ss.c_str()))
+               || (allowSs12 && FileUtil::fileExists((db + "_ss12.dbtype").c_str()));
+    }
+
+    // --ss-12st 1 scores the 12-state alphabet only when query and target both have it, otherwise 3Di only
+    static void warnIfNo12St(const LocalParameters &par, const std::string &query, const std::string &target) {
+        // forcing the Foldseek 2 e-values fails later with its own error
+        if (par.useAuxScoring == false || par.evalueNNMode == LocalParameters::EVALUE_NN_MODE_3DI_12ST) {
+            return;
+        }
+        const bool query12St = has12St(query, true);
+        const bool target12St = has12St(target, false);
+        if (query12St && target12St) {
+            return;
+        }
+        const char *which = (query == target) ? "the database has"
+                          : (query12St == false && target12St == false) ? "the query and target databases have"
+                          : (query12St == false) ? "the query database has" : "the target database has";
+        Debug(Debug::WARNING) << "--ss-12st 1, but " << which << " no 12-state alphabet: searching with 3Di only.\n"
+                              << "Create it with createdb --ss-12st 1, or upgrade a database with add12st.\n";
     }
 
     // Mask redundant 12st positions for query sequences only.

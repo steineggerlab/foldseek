@@ -7,6 +7,7 @@
 #include "structurecluster.sh.h"
 #include <cassert>
 #include <LocalParameters.h>
+#include "StructureUtil.h"
 
 void setStructureClusterWorkflowDefaults(LocalParameters *p) {
     p->spacedKmer = true;
@@ -91,6 +92,7 @@ int structurecluster(int argc, const char **argv, const Command& command) {
     par.printParameters(command.cmd, argc, argv, *command.params);
 
     setStructuralClusterAutomagicParameters(par);
+    StructureUtil::warnIfNo12St(par, par.db1, par.db1);
 
     std::string tmpDir = par.db3;
     std::string hash = SSTR(par.hashParameter(command.databases, par.filenames, par.clusterworkflow));
