@@ -45,6 +45,7 @@ Foldseek enables fast and sensitive comparisons of large protein structure sets,
     - [Databases](#databases)
       - [Create custom databases and indexes](#create-custom-databases-and-indexes)
       - [Create custom database from protein sequence (FASTA)](#create-custom-database-from-protein-sequence-fasta)
+      - [Create custom profile database from protein sequence (FASTA)](#create-custom-profile-database-from-protein-sequence-fasta)
       - [Pad database for fast GPU search](#pad-database-for-fast-gpu-search)
     - [Cluster](#cluster)
       - [Output Cluster](#output-cluster)
@@ -67,6 +68,7 @@ Foldseek enables fast and sensitive comparisons of large protein structure sets,
   - [Examples](#examples)
     - [Faster Search with GPU Acceleration](#faster-search-with-gpu-acceleration)
     - [Fast Structure Search from FASTA input](#fast-structure-search-from-fasta-input)
+    - [Fast profile search from FASTA input](#fast-profile-search-from-fasta-input)
     - [Rescore aligments using TMscore](#rescore-aligments-using-tmscore)
     - [Query centered multiple sequence alignment](#query-centered-multiple-sequence-alignment)
 
@@ -225,6 +227,25 @@ Accelerate inference by one to two magnitudes using GPU(s) (`--gpu 1`)
 ```
 foldseek createdb db.fasta db --prostt5-model weights --gpu 1
 ```
+- Use the `CUDA_VISIBLE_DEVICES` variable to select the GPU device(s).
+  - `CUDA_VISIBLE_DEVICES=0` to use GPU 0.
+  - `CUDA_VISIBLE_DEVICES=0,1` to use GPUs 0 and 1.
+
+#### Create custom profile database from protein sequence (FASTA)
+Create a database of predicted 3Di and 12-state profiles from FASTA files using the ModernProst protein language model. It runs by default on CPU.
+Like the ProstT5 database, it contains no Cα coordinates, so features requiring Cα information, such as `--alignment-type 1`, TM-score or LDDT output, are not available.
+
+```
+foldseek databases ModernProst weights tmp
+foldseek createdb db.fasta db --modernprost-model weights
+```
+
+Accelerate inference using GPU(s) (`--gpu 1`)
+
+```
+foldseek createdb db.fasta db --modernprost-model weights --gpu 1
+```
+
 - Use the `CUDA_VISIBLE_DEVICES` variable to select the GPU device(s).
   - `CUDA_VISIBLE_DEVICES=0` to use GPU 0.
   - `CUDA_VISIBLE_DEVICES=0,1` to use GPUs 0 and 1.
@@ -446,6 +467,18 @@ foldseek databases PDB pdb tmp
 foldseek easy-search QUERY.fasta pdb res.m8 tmp --prostt5-model weights
 ```
 The translation with ProstT5 can be accelerated by using GPU(s) (`--gpu 1`) and multiple GPUs can be used by setting the `CUDA_VISIBLE_DEVICES` variable.
+
+#### Fast profile search from FASTA input
+Protein sequences can also be searched as 3Di and 12-state profiles predicted by ModernProst.
+Read more [here](#create-custom-profile-database-from-protein-sequence-fasta).
+
+```
+foldseek databases ModernProst weights tmp
+foldseek databases PDB pdb tmp
+foldseek easy-search QUERY.fasta pdb res.m8 tmp --modernprost-model weights
+```
+Against a target database that includes the 12-state alphabet (`foldseek createdb structures/ db --ss-12st 1`), add `--ss-12st 1` to use it in the search.
+The prediction with ModernProst can be accelerated by using GPU(s) (`--gpu 1`) and multiple GPUs can be used by setting the `CUDA_VISIBLE_DEVICES` variable.
 
 
 ### Rescore aligments using TMscore
