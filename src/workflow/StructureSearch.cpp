@@ -146,9 +146,9 @@ int structuresearch(int argc, const char **argv, const Command &command) {
         par.alignmentMode = Parameters::ALIGNMENT_MODE_SCORE_ONLY;
         par.sortByStructureBits = 0;
         //par.evalThr = 10; we want users to adjust this one. Our default is 10 anyhow.
-        // with the 12-state alphabet, the candidates for LoLalign come from the 3Di+AA+12-state alignment
+        // with the 12-state alphabet on both sides, the candidates for LoLalign come from the 3Di+AA+12-state alignment
         const int lolAlignmentType = par.alignmentType;
-        if (par.useAuxScoring) {
+        if (par.useAuxScoring && StructureUtil::has12St(query, true) && StructureUtil::has12St(target, false)) {
             par.alignmentType = LocalParameters::ALIGNMENT_TYPE_3DI_AA;
         }
         cmd.addVariable("STRUCTUREALIGN_PAR", par.createParameterString(par.structurealign).c_str());
