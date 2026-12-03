@@ -16,4 +16,4 @@ ResolvedStructureProfileDbs resolveStructureProfileDbs(LocalParameters &par,
 
 std::string createAaProfileParameters(LocalParameters &par);
 std::string create3DiProfileParameters(LocalParameters &par);
-std::string create12StateProfileParameters(LocalParameters &par);
+std::string create12StateProfileParameters(LocalParameters &par, const std::string &matrixFile);

@@ -14,25 +14,6 @@
 
 namespace {
 
-std::string getSerializedMatrix(LocalParameters &par,
-                                const std::string &matrixName,
-                                const std::string &serializedName = "") {
-    for (size_t i = 0; i < par.substitutionMatrices.size(); i++) {
-        if (par.substitutionMatrices[i].name == matrixName) {
-            std::string matrixData(
-                reinterpret_cast<const char *>(par.substitutionMatrices[i].subMatData),
-                par.substitutionMatrices[i].subMatDataLen
-            );
-            std::string mutableName = serializedName.empty() ? matrixName : serializedName;
-            char *serializedMatrix = BaseMatrix::serialize(mutableName, matrixData);
-            std::string result(serializedMatrix);
-            free(serializedMatrix);
-            return result;
-        }
-    }
-    return "";
-}
-
 std::string createProfileParameters(LocalParameters &par,
                                     const std::string &matrixFile,
                                     const MultiParam<PseudoCounts> &pca,
@@ -158,8 +139,8 @@ std::string create3DiProfileParameters(LocalParameters &par) {
                                    true);
 }
 
-std::string create12StateProfileParameters(LocalParameters &par) {
-    const std::string matrixAlias = getSerializedMatrix(par, "12st.out", "blosum62.out");
+std::string create12StateProfileParameters(LocalParameters &par, const std::string &matrixFile) {
+    const std::string matrixAlias = matrixFile;
     const MultiParam<NuclAA<int> > gapOpen(NuclAA<int>(11, par.gapOpen.values.nucleotide()));
     const MultiParam<NuclAA<int> > gapExtend(NuclAA<int>(1, par.gapExtend.values.nucleotide()));
     par.profileAuxChannel = 1;

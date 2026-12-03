@@ -47,7 +47,31 @@ int result2structprofile(int argc, const char **argv, const Command &command) {
     if (resolved.ss12InputDb.empty() == false && resolved.ss12TargetDb.empty() == false) {
         cmd.addVariable("INPUT_SS12_DB", resolved.ss12InputDb.c_str());
         cmd.addVariable("TARGET_SS12_DB", resolved.ss12TargetDb.c_str());
-        cmd.addVariable("PROFILE_SS12_PAR", create12StateProfileParameters(par).c_str());
+        // The 12-state matrix goes to result2profile as a file named blosum62.out. A matrix takes its name from its
+        // file, so result2profile scores with the 12-state matrix and uses the precomputed gap 11/1 statistics it
+        // has for that name; it can't compute them for the 12-state matrix itself. Passing "12st.out" fails for that
+        // reason, and passing the matrix data serialized under the name blosum62.out doesn't work either:
+        // createParameterString keeps only the name, so the child loaded the real BLOSUM62.
+        const std::string matrixDir = par.db4 + "_ss12mat";
+        if (FileUtil::directoryExists(matrixDir.c_str()) == false && FileUtil::makeDir(matrixDir.c_str()) == false) {
+            Debug(Debug::ERROR) << "Cannot create " << matrixDir << "\n";
+            EXIT(EXIT_FAILURE);
+        }
+        const std::string matrixFile = matrixDir + "/blosum62.out";
+        bool found = false;
+        for (size_t i = 0; i < par.substitutionMatrices.size(); i++) {
+            if (par.substitutionMatrices[i].name == "12st.out") {
+                FileUtil::writeFile(matrixFile, par.substitutionMatrices[i].subMatData, par.substitutionMatrices[i].subMatDataLen);
+                found = true;
+                break;
+            }
+        }
+        if (found == false) {
+            Debug(Debug::ERROR) << "12-state substitution matrix not found\n";
+            EXIT(EXIT_FAILURE);
+        }
+        cmd.addVariable("SS12_MATRIX_DIR", matrixDir.c_str());
+        cmd.addVariable("PROFILE_SS12_PAR", create12StateProfileParameters(par, matrixFile).c_str());
         cmd.addVariable("CREATE_SS12_PROFILE", "1");
         if (par.profileOutputMode == 1) {
             cmd.addVariable("PROFILE_SS12_OUTPUT_COLUMNS", "12");
