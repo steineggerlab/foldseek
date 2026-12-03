@@ -1230,32 +1230,10 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 // pull the next non-empty key from the shared manifest
 #pragma omp critical (gcslist)
                 {
-                    bool skipFilter = filter != '\0' && obj_name.length() >= 9 && obj_name[8] == filter;
-                    bool allowedSuffix = Util::endsWith(".cif", obj_name) || Util::endsWith(".pdb", obj_name);
-                    if (skipFilter && allowedSuffix) {
-                        unsigned int thread_idx = 0;
-#ifdef OPENMP
-                        thread_idx = static_cast<unsigned int>(omp_get_thread_num());
-#endif
-                        progress.updateProgress();
-
-                        auto reader = client.ReadObject(bucket_name, obj_name);
-                        if (!reader.status().ok()) {
-                            Debug(Debug::ERROR) << reader.status().message() << "\n";
-                        } else {
-                            std::string contents{std::istreambuf_iterator<char>{reader}, {}};
-                            if (readStructure.loadFromBuffer(contents.c_str(), contents.size(), obj_name, inputFormat) == false) {
-                                incorrectFiles++;
-                            } else {
-                                __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
-                                writeStructureEntry(
-                                    mat, readStructure, structureTo3Di, structureTo12St, pulchra,
-                                    alphabet3di, alphabetAA, camol, header, aadbw, hdbw, torsiondbw, cadbw,
-                                    par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
-                                    globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
-                                    mappingWriter, foldcompWriter
-                                );
-                            }
+                    ssize_t read;
+                    while ((read = getline(&manifestLine, &manifestLen, manifest)) != -1) {
+                        if (read > 0 && manifestLine[read - 1] == '\n') {
+                            manifestLine[--read] = '\0';
                         }
                         if (read == 0) {
                             continue;
@@ -1290,7 +1268,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 } else {
                     __sync_add_and_fetch(&needToWriteModel, (readStructure.modelCount > 1));
                     writeStructureEntry(
-                        mat, readStructure, structureTo3Di, pulchra,
+                        mat, readStructure, structureTo3Di, structureTo12St, pulchra,
                         alphabet3di, alphabetAA, camol, header, resId, aadbw, hdbw, torsiondbw, cadbw,
                         par.chainNameMode, par.maskBfactorThreshold, tooShort, notProtein, globalCnt, thread_idx, par.coordStoreMode,
                         globalFileidCnt, entrynameToFileId, filenameToFileId, fileIdToName,
