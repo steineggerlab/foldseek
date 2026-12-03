@@ -9,6 +9,7 @@
 #include "structureto12st.h"
 #include "SubstitutionMatrix.h"
 #include "FileUtil.h"
+#include "PrefilteringIndexReader.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -36,6 +37,17 @@ int add12st(int argc, const char **argv, const Command &command) {
         return EXIT_SUCCESS;
     }
 
+    // a padded GPU DB stores numeric codes, which the encoder below would turn into X
+    if ((DBReader<unsigned int>::getExtendedDbtype(ssReader.getDbtype()) & Parameters::DBTYPE_EXTENDED_GPU) != 0) {
+        Debug(Debug::ERROR) << "add12st does not support padded databases: run it on the database before makepaddedseqdb, then pad it again\n";
+        EXIT(EXIT_FAILURE);
+    }
+    // an index keeps its own copy of _ss, which would stay 3Di-only
+    if (PrefilteringIndexReader::searchForIndex(dbBase).empty() == false) {
+        Debug(Debug::ERROR) << "add12st does not update the index of " << dbBase << ": remove the index, run add12st, then run createindex again\n";
+        EXIT(EXIT_FAILURE);
+    }
+
     // Open AA sequence db (needed for PULCHRA amino acid input)
     DBReader<unsigned int> aaReader(dbBase.c_str(), (dbBase + ".index").c_str(), par.threads,
                                     DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
@@ -46,27 +58,19 @@ int add12st(int argc, const char **argv, const Command &command) {
                                     DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
     caReader.open(DBReader<unsigned int>::NOSORT);
 
-    // Move old _ss to _ss_old; the moves below handle a single data file only
+    // the moves at the end handle a single data file only
     if (ssReader.getDataFileCnt() > 1) {
         Debug(Debug::ERROR) << "add12st does not support databases split into several data files (" << dbSs << ".0, .1, ...)\n";
         EXIT(EXIT_FAILURE);
     }
-    std::string dbSsOld = dbBase + "_ss_old";
-    std::string dbSsOldIndex = dbBase + "_ss_old.index";
-    std::string dbSsOldDbtype = dbBase + "_ss_old.dbtype";
-    FileUtil::move(dbSs.c_str(), dbSsOld.c_str());
-    FileUtil::move(dbSsIndex.c_str(), dbSsOldIndex.c_str());
-    FileUtil::move(dbSsDbtype.c_str(), dbSsOldDbtype.c_str());
+    DBReader<unsigned int> &ssOldReader = ssReader;
 
-    // Re-open old _ss from its new location
-    ssReader.close();
-    DBReader<unsigned int> ssOldReader(dbSsOld.c_str(), dbSsOldIndex.c_str(), par.threads,
-                                       DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
-    ssOldReader.open(DBReader<unsigned int>::NOSORT);
-
+    // write the new _ss next to the old one and swap them only once it is complete
+    std::string dbSsNew = dbBase + "_ss_new";
+    std::string dbSsNewIndex = dbBase + "_ss_new.index";
     int ssDbtype = DBReader<unsigned int>::setExtendedDbtype(Parameters::DBTYPE_AMINO_ACIDS,
                                                              Parameters::DBTYPE_EXTENDED_AUX_SEQ);
-    DBWriter ssWriter(dbSs.c_str(), dbSsIndex.c_str(), par.threads, par.compressed, ssDbtype);
+    DBWriter ssWriter(dbSsNew.c_str(), dbSsNewIndex.c_str(), par.threads, par.compressed, ssDbtype);
     ssWriter.open();
 
     SubstitutionMatrix mat(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, par.scoreBias);
@@ -153,6 +157,10 @@ int add12st(int argc, const char **argv, const Command &command) {
     ssOldReader.close();
     caReader.close();
     aaReader.close();
+
+    // old _ss -> _ss_old, new _ss -> _ss
+    DBReader<unsigned int>::moveDb(dbSs, dbBase + "_ss_old");
+    DBReader<unsigned int>::moveDb(dbSsNew, dbSs);
 
     Debug(Debug::INFO) << "Database updated successfully. Old _ss saved as _ss_old.\n";
     return EXIT_SUCCESS;
