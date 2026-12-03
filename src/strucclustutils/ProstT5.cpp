@@ -275,7 +275,9 @@ std::string ProstT5::predict(const std::string& aa) {
     ggml_build_forward_expand(gf, h);
 
     std::string result;
-    if (!ggml_gallocr_alloc_graph(galloc, gf)) { ggml_free(ctx); return result; }
+    if (!ggml_gallocr_alloc_graph(galloc, gf)) {
+        fail("ProstT5: cannot allocate memory on " + std::string(ggml_backend_name(model.backend)) + " for a sequence of length " + std::to_string(N));
+    }
     ggml_backend_tensor_set(inp_tok, tok.data(), 0, tok.size() * sizeof(int32_t));
     {
         std::vector<int32_t> bkt((size_t) T * T);
@@ -285,7 +287,9 @@ std::string ProstT5::predict(const std::string& aa) {
         ggml_backend_tensor_set(inp_bkt, bkt.data(), 0, bkt.size() * sizeof(int32_t));
     }
     if (model.is_cpu) ggml_backend_cpu_set_n_threads(model.backend, n_threads);
-    if (ggml_backend_graph_compute(model.backend, gf) != GGML_STATUS_SUCCESS) { ggml_free(ctx); return result; }
+    if (ggml_backend_graph_compute(model.backend, gf) != GGML_STATUS_SUCCESS) {
+        fail("ProstT5: inference failed on " + std::string(ggml_backend_name(model.backend)) + " for a sequence of length " + std::to_string(N));
+    }
 
     const int W = N + 1, C = (int) h->ne[2];
     std::vector<float> out((size_t) W * C);
