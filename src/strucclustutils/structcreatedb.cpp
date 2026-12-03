@@ -622,6 +622,9 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             wSs.open(); wSs12.open(); wAA.open();
             Debug::Progress progress(reader.getSize());
             const int mpThreads = par.gpu == 1 ? (int) devices.size() : par.threads;
+            // blocks small enough that every worker (thread or GPU) gets one; large DBs keep the capped block size
+            const size_t blockCap = par.gpu == 1 ? (size_t) 32768 : (size_t) std::max(1, par.modernprostBatch) * 8;
+            const size_t blockSize = std::max((size_t) 1, std::min(blockCap, (reader.getSize() + mpThreads - 1) / std::max(1, mpThreads)));
 #pragma omp parallel num_threads(mpThreads)
             {
                 int thread_idx = 0;
@@ -634,8 +637,6 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 }
                 ModernProst context(par.gpu == 1 ? *gpuModel : *cpuModel, 1);
                 std::vector<uint8_t> r3, r12, rAA;
-                const size_t blockSize = par.gpu == 1 ? (size_t) 32768
-                                                      : (size_t) std::max(1, par.modernprostBatch) * 8;
                 const size_t graphCacheBytes = par.gpu == 1 ? ((size_t) 8 << 30) : ((size_t) 1 << 30);
                 std::vector<std::string> blkSeq;
                 std::vector<unsigned int> blkKey;
