@@ -111,11 +111,12 @@ ResolvedStructureProfileDbs resolveStructureProfileDbs(LocalParameters &par,
     const bool packedTarget3Di12St = FileUtil::fileExists((resolved.ssTargetDb + ".dbtype").c_str())
         && StructureUtil::is3Di12StDb(FileUtil::parseDbType(resolved.ssTargetDb.c_str()));
 
-    if (packedInput3Di12St || packedTarget3Di12St) {
-        if (db2NoIndexName != par.db2) {
-            Debug(Debug::ERROR) << "12-state profile generation for indexed targets is not supported yet.\n";
-            EXIT(EXIT_FAILURE);
+    if (db2NoIndexName != par.db2) {
+        // the 12-state profile reads the target's packed _ss DB, which an index doesn't provide
+        if (packedInput3Di12St && packedTarget3Di12St) {
+            Debug(Debug::WARNING) << "The target is an index: building 3Di and amino acid profiles only, without the 12-state alphabet\n";
         }
+        return resolved;
     }
     if (packedInput3Di12St) {
         resolved.ss12InputDb = resolved.ssInputDb;

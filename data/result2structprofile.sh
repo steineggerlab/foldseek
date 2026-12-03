@@ -5,7 +5,7 @@ TARGET="$2"
 RESULT="$3"
 OUT="$4"
 INPUT_SS_DB="${INPUT_SS_DB:-${INPUT}_ss}"
-TARGET_SS_DB="${TARGET_SS_DB:-${TARGET}_ss${INDEXEXT}}"
+TARGET_SS_DB="${TARGET_SS_DB:-${TARGET}_ss}"
 
 fail() {
     echo "$1" >&2
@@ -22,7 +22,7 @@ fi
 
 if [ -e "${INPUT}.dbtype" ]; then
     # shellcheck disable=SC2086
-    $RUNNER "$MMSEQS" base:result2profile "${INPUT}" "${TARGET}${INDEXEXT}" "${RESULT}" "${OUT}" ${PROFILE_PAR} \
+    $RUNNER "$MMSEQS" base:result2profile "${INPUT}" "${TARGET}" "${RESULT}" "${OUT}" ${PROFILE_PAR} \
         || fail "result2profile for AA died"
 fi
 
