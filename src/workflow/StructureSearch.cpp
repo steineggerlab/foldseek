@@ -6,6 +6,7 @@
 #include "FileUtil.h"
 #include "LocalParameters.h"
 #include "PrefilteringIndexReader.h"
+#include "StructureUtil.h"
 #include "structuresearch.sh.h"
 #include "structureiterativesearch.sh.h"
 #include "structureprofile.sh.h"
@@ -95,6 +96,7 @@ int structuresearch(int argc, const char **argv, const Command &command) {
     par.filenames.pop_back();
     std::string query = par.filenames.back().c_str();
     cmd.addVariable("QUERY_PREFILTER", (query+"_ss").c_str());
+    StructureUtil::warnIfNo12St(par, query, target);
 
     const bool isIndex = PrefilteringIndexReader::searchForIndex(target).empty() == false;
     cmd.addVariable("INDEXEXT", isIndex ? ".idx" : NULL);
