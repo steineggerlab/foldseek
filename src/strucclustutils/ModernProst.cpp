@@ -183,6 +183,15 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
     if (head_3di->ne[0] != (int64_t) hp.n_embd || head_3di->ne[1] != 20 || head_12st->ne[0] != (int64_t) hp.n_embd || head_12st->ne[1] != 12) {
         fail("ModernProst: the output heads must predict 20 3Di and 12 12-state states");
     }
+    if (hp.n_head * hp.head_dim != hp.n_embd) {
+        fail("ModernProst: head_count x key_length must equal embedding_length");
+    }
+    if (tok_embd->ne[0] != (int64_t) hp.n_embd || tok_embd->ne[1] < (int64_t) vocab.size()) {
+        fail("ModernProst: tok_embd must hold an embedding_length row for every vocab entry");
+    }
+    if (vocab.find("<unk>") == vocab.end()) {
+        fail("ModernProst: vocab has no <unk>");
+    }
     layers.resize(hp.n_layer);
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const std::string b = "blk." + std::to_string(il) + ".";
@@ -193,6 +202,11 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
         L.ffn_down  = need(ctx_w, b + "ffn_down.weight");
         L.qkv.linear = need(ctx_w, b + "attn_qkv.weight");
         L.out.linear = need(ctx_w, b + "attn_out.weight");
+        const int64_t n_embd = hp.n_embd;
+        if (L.qkv.linear->ne[0] != n_embd || L.qkv.linear->ne[1] != 3 * n_embd
+            || L.out.linear->ne[0] != n_embd || L.out.linear->ne[1] != n_embd) {
+            fail("ModernProst: unexpected shape of " + b + "attn_qkv.weight or " + b + "attn_out.weight");
+        }
         for (int k = 0; k < 2; ++k) {
             ModernProstNoble & n = k == 0 ? L.qkv : L.out;
             const std::string t = k == 0 ? "qkv" : "out";
@@ -427,6 +441,16 @@ ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot, 
     ggml_init_params ip = { mem, nullptr, true };
     c.ctx = ggml_init(ip);
     c.gf = build_graph(c, n_tokens, n_seq);
+    for (int i = 0; i < ggml_graph_n_nodes(c.gf); ++i) {
+        const ggml_tensor * t = ggml_graph_node(c.gf, i);
+        if (!ggml_backend_supports_op(backend, t)) {
+            std::string why;
+            if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+                why = " for head size " + std::to_string(model.hp.head_dim) + " (CUDA builds have FlashAttention for head size 32 only)";
+            }
+            fail(std::string("ModernProst: ") + ggml_backend_name(backend) + " cannot run " + ggml_op_desc(t) + why);
+        }
+    }
     c.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     bool ok = ggml_gallocr_reserve(c.galloc, c.gf);
     if (!ok && evict_except(keep)) {
