@@ -113,6 +113,8 @@ if(ENABLE_PROSTT5)
         set(GGML_CUDA_NO_VMM ON)
         # ProstT5 does not use ggml_flash_attn_ext; stub out the FlashAttention kernels to cut CUDA build time
         set(GGML_CUDA_FA OFF)
+        # F16 models never use the quantized matmul kernels; with this, ggml doesn't compile them
+        set(GGML_CUDA_FORCE_CUBLAS ON)
     endif()
     if (APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         set(GGML_METAL OFF)
