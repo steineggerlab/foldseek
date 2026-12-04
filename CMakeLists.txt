@@ -116,6 +116,8 @@ if(ENABLE_PROSTT5 OR ENABLE_MODERNPROST)
         # ProstT5 does not use ggml_flash_attn_ext, ModernProst does; without ModernProst, skip the FlashAttention kernels to cut CUDA build time
         if (ENABLE_MODERNPROST)
             set(GGML_CUDA_FA ON)
+            # ModernProst's head size is 32; skip the FlashAttention kernels for other head sizes
+            set(GGML_CUDA_FA_D32_ONLY ON)
         else()
             set(GGML_CUDA_FA OFF)
         endif()
