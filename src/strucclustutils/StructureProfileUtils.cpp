@@ -14,6 +14,12 @@
 
 namespace {
 
+// As on master: the 3Di profile uses 0.1, or with --e-profile set, the 0.001 of the amino acid profile.
+// The 12-state profile follows the 3Di one.
+double structureProfileEval(LocalParameters &par) {
+    return par.PARAM_E_PROFILE.wasSet ? 0.001 : 0.1;
+}
+
 std::string createProfileParameters(LocalParameters &par,
                                     const std::string &matrixFile,
                                     const MultiParam<PseudoCounts> &pca,
@@ -118,7 +124,7 @@ std::string createAaProfileParameters(LocalParameters &par) {
                                    MultiParam<PseudoCounts>(PseudoCounts(4.1, 5.8)),
                                    1,
                                    1.0f,
-                                   par.PARAM_MASK_PROFILE.wasSet ? par.maskProfile : 1,
+                                   1,
                                    0.9f,
                                    0.001,
                                    true,
@@ -134,8 +140,8 @@ std::string create3DiProfileParameters(LocalParameters &par) {
                                    1.0f,
                                    0,
                                    0.9f,
-                                   0.1,
-                                   false,
+                                   structureProfileEval(par),
+                                   par.PARAM_E_PROFILE.wasSet,
                                    true);
 }
 
@@ -152,8 +158,8 @@ std::string create12StateProfileParameters(LocalParameters &par, const std::stri
                                    1.0f,
                                    0,
                                    0.9f,
-                                   0.1,
-                                   false,
+                                   structureProfileEval(par),
+                                   par.PARAM_E_PROFILE.wasSet,
                                    true,
                                    &gapOpen,
                                    &gapExtend);
