@@ -5,6 +5,14 @@
 
 #include <cstdint>
 
+#ifdef GGML_CUDA_FORCE_CUBLAS
+// the quantized matmul kernels are not compiled; ggml_cuda_should_use_mmq never selects them
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+    GGML_ABORT("quantized matmul kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)");
+}
+#else
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -314,6 +322,8 @@ void ggml_cuda_mul_mat_q(
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
+
+#endif // GGML_CUDA_FORCE_CUBLAS
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS

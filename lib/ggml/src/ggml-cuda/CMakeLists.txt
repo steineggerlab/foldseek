@@ -103,17 +103,24 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
-    file(GLOB   SRCS "template-instances/fattn-tile*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/fattn-mma*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/mmq*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    # Foldseek: skip the FlashAttention kernels without GGML_CUDA_FA and the quantized matmul kernels with GGML_CUDA_FORCE_CUBLAS
+    if (GGML_CUDA_FA)
+        file(GLOB   SRCS "template-instances/fattn-tile*.cu")
+        list(APPEND GGML_SOURCES_CUDA ${SRCS})
+        file(GLOB   SRCS "template-instances/fattn-mma*.cu")
+        list(APPEND GGML_SOURCES_CUDA ${SRCS})
+        ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
+        list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    else()
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX ".*fattn.*")
+    endif()
+    if (NOT GGML_CUDA_FORCE_CUBLAS)
+        file(GLOB   SRCS "template-instances/mmq*.cu")
+        list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    endif()
 
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
