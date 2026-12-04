@@ -329,11 +329,15 @@ writeStructureEntry(SubstitutionMatrix & mat, GemmiWrapper & readStructure, Stru
                                                         &readStructure.c[chainStart],
                                                         &readStructure.cb[chainStart],
                                                         chainLen);
-        char * states12st = structureTo12St.structure2states(&readStructure.ca[chainStart],
-                                                             &readStructure.n[chainStart],
-                                                             &readStructure.c[chainStart],
-                                                             &readStructure.cb[chainStart],
-                                                             chainLen);
+        // the 12-state states are only written with --ss-12st 1
+        char * states12st = NULL;
+        if (par.useAuxScoring) {
+            states12st = structureTo12St.structure2states(&readStructure.ca[chainStart],
+                                                          &readStructure.n[chainStart],
+                                                          &readStructure.c[chainStart],
+                                                          &readStructure.cb[chainStart],
+                                                          chainLen);
+        }
         for (size_t pos = 0; pos < chainLen; pos++) {
             if (par.useAuxScoring) {
                 alphabet3di.push_back(static_cast<char>(states[pos] * Alphabet12St::STATE_CNT + states12st[pos]));
