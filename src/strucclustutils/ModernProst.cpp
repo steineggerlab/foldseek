@@ -410,11 +410,15 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
     return gf;
 }
 
-ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot) {
+// keep: the graph of the batch still computing, which must not be freed
+ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot, const Cached * keep) {
     auto key = std::make_tuple(n_tokens, n_seq, slot);
     auto it = cache.find(key);
     if (it != cache.end()) {
         return &it->second;
+    }
+    if (cache_bytes() > cache_budget) {
+        evict_except(keep);
     }
     Cached c;
     c.n_tokens = n_tokens;
@@ -424,13 +428,36 @@ ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot) 
     c.ctx = ggml_init(ip);
     c.gf = build_graph(c, n_tokens, n_seq);
     c.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    if (!ggml_gallocr_reserve(c.galloc, c.gf)) {
+    bool ok = ggml_gallocr_reserve(c.galloc, c.gf);
+    if (!ok && evict_except(keep)) {
+        // out of memory: retry once without the other cached graphs
+        ggml_gallocr_free(c.galloc);
+        c.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ok = ggml_gallocr_reserve(c.galloc, c.gf);
+    }
+    if (!ok) {
         ggml_gallocr_free(c.galloc);
         ggml_free(c.ctx);
         return nullptr;
     }
     auto res = cache.emplace(key, c);
     return &res.first->second;
+}
+
+// frees every cached graph except keep; returns whether it freed any
+bool ModernProst::evict_except(const Cached * keep) {
+    bool freed = false;
+    for (auto it = cache.begin(); it != cache.end();) {
+        if (&it->second == keep) {
+            ++it;
+            continue;
+        }
+        if (it->second.galloc) ggml_gallocr_free(it->second.galloc);
+        if (it->second.ctx)    ggml_free(it->second.ctx);
+        it = cache.erase(it);
+        freed = true;
+    }
+    return freed;
 }
 
 size_t ModernProst::cache_bytes() const {
@@ -449,7 +476,7 @@ void ModernProst::clear_cache() {
     cache.clear();
 }
 
-bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int slot) {
+bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int slot, const Cached * keep) {
     st.B = (int) seqs.size();
     if (st.B == 0) return false;
     st.ids.assign(st.B, {});
@@ -462,7 +489,7 @@ bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int 
     st.n = bucket_for(maxlen);
     const int n = st.n, B = st.B;
 
-    st.c = get_graph(n, B, slot);
+    st.c = get_graph(n, B, slot, keep);
     if (st.c == nullptr) return false;
 
     const size_t tot = (size_t) n * B;
@@ -668,7 +695,7 @@ bool ModernProst::predict_profiles_many(const std::vector<std::string> & seqs,
         std::vector<std::string> seqs_b;
         for (size_t k : batches[bi]) seqs_b.push_back(items[k].seq);
         Staged cur;
-        if (!stage(seqs_b, cur, (int) (bi & 1))) return false;
+        if (!stage(seqs_b, cur, (int) (bi & 1), prev_idx ? prev.c : nullptr)) return false;
         if (!upload(cur)) return false;
         std::vector<std::vector<float>> l3, l12;
         if (prev_idx && !collect(prev, l3, l12)) return false;

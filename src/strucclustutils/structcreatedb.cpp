@@ -640,8 +640,8 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                     gpuModel.reset(new ModernProstModel(par.modernprostModel, devices[thread_idx]));
                 }
                 ModernProst context(par.gpu == 1 ? *gpuModel : *cpuModel, 1);
+                context.set_cache_budget(par.gpu == 1 ? ((size_t) 8 << 30) : ((size_t) 1 << 30));
                 std::vector<uint8_t> r3, r12, rAA;
-                const size_t graphCacheBytes = par.gpu == 1 ? ((size_t) 8 << 30) : ((size_t) 1 << 30);
                 std::vector<std::string> blkSeq;
                 std::vector<unsigned int> blkKey;
                 std::vector<std::vector<uint8_t>> blk3, blk12;
@@ -673,9 +673,6 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                         wSs.writeData((const char *) r3.data(),  r3.size(),  key, thread_idx);
                         wSs12.writeData((const char *) r12.data(), r12.size(), key, thread_idx);
                         wAA.writeData((const char *) rAA.data(), rAA.size(), key, thread_idx);
-                    }
-                    if (context.cache_bytes() > graphCacheBytes) {
-                        context.clear_cache();
                     }
                 }
             }

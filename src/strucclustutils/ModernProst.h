@@ -78,6 +78,8 @@ public:
                                const ModernProstBatchPolicy & pol = ModernProstBatchPolicy(),
                                const std::function<void(size_t)> & on_done = nullptr);
 
+    // cached graphs are freed before adding a new one once their compute buffers exceed this
+    void set_cache_budget(size_t bytes) { cache_budget = bytes; }
     void clear_cache();
     size_t cache_bytes() const;
 
@@ -94,7 +96,8 @@ private:
         int n_tokens = 0, n_seq = 1;
         bool mask_f16 = false;
     };
-    Cached * get_graph(int n_tokens, int n_seq, int slot = 0);
+    Cached * get_graph(int n_tokens, int n_seq, int slot, const Cached * keep);
+    bool evict_except(const Cached * keep);
 
     struct Staged {
         std::vector<std::vector<int32_t>> ids;
@@ -104,7 +107,7 @@ private:
         std::vector<uint16_t> m16f, m16s;
         std::vector<float>    m32f, m32s;
     };
-    bool stage(const std::vector<std::string> & seqs, Staged & st, int slot);
+    bool stage(const std::vector<std::string> & seqs, Staged & st, int slot, const Cached * keep);
     bool upload(Staged & st);
     bool compute_async(Staged & st);
     bool collect(Staged & st, std::vector<std::vector<float>> & logits_3di,
@@ -117,6 +120,7 @@ private:
     ggml_backend_t backend = nullptr;
     bool own_backend = false;
     std::map<std::tuple<int,int,int>, Cached> cache;
+    size_t cache_budget = SIZE_MAX;
 };
 
 #endif
