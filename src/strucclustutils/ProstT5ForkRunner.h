@@ -138,6 +138,7 @@ void prostt5Forking(
         msgsnd(msgid, &quitMsg, sizeof(quitMsg.idx), 0);
     }
 
+    bool childFailed = false;
     for (const pid_t& child_pid : children) {
         int status = 0;
         while (waitpid(child_pid, &status, 0) == -1) {
@@ -145,10 +146,18 @@ void prostt5Forking(
                 continue;
             }
             perror("waitpid");
+            status = -1;
             break;
+        }
+        if (status == -1 || WIFEXITED(status) == false || WEXITSTATUS(status) != 0) {
+            childFailed = true;
         }
     }
     msgctl(msgid, IPC_RMID, nullptr);
+    if (childFailed) {
+        Debug(Debug::ERROR) << "A ProstT5 worker process failed\n";
+        EXIT(EXIT_FAILURE);
+    }
     fflush(NULL);
     sync();
     std::pair<std::string, std::string> outDb = std::make_pair(db, index);
