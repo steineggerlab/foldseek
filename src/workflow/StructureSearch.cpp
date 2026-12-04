@@ -6,6 +6,7 @@
 #include "FileUtil.h"
 #include "LocalParameters.h"
 #include "PrefilteringIndexReader.h"
+#include "StructureUtil.h"
 #include "structuresearch.sh.h"
 #include "structureiterativesearch.sh.h"
 #include "structureprofile.sh.h"
@@ -95,6 +96,7 @@ int structuresearch(int argc, const char **argv, const Command &command) {
     par.filenames.pop_back();
     std::string query = par.filenames.back().c_str();
     cmd.addVariable("QUERY_PREFILTER", (query+"_ss").c_str());
+    StructureUtil::warnIfNo12St(par, query, target);
 
     const bool isIndex = PrefilteringIndexReader::searchForIndex(target).empty() == false;
     cmd.addVariable("INDEXEXT", isIndex ? ".idx" : NULL);
@@ -144,7 +146,13 @@ int structuresearch(int argc, const char **argv, const Command &command) {
         par.alignmentMode = Parameters::ALIGNMENT_MODE_SCORE_ONLY;
         par.sortByStructureBits = 0;
         //par.evalThr = 10; we want users to adjust this one. Our default is 10 anyhow.
+        // with the 12-state alphabet on both sides, the candidates for LoLalign come from the 3Di+AA+12-state alignment
+        const int lolAlignmentType = par.alignmentType;
+        if (par.useAuxScoring && StructureUtil::has12St(query, true) && StructureUtil::has12St(target, false)) {
+            par.alignmentType = LocalParameters::ALIGNMENT_TYPE_3DI_AA;
+        }
         cmd.addVariable("STRUCTUREALIGN_PAR", par.createParameterString(par.structurealign).c_str());
+        par.alignmentType = lolAlignmentType;
     }else if(par.alignmentType == LocalParameters::ALIGNMENT_TYPE_3DI_AA || par.alignmentType == LocalParameters::ALIGNMENT_TYPE_3DI){
         cmd.addVariable("ALIGNMENT_ALGO", "structurealign");
         cmd.addVariable("QUERY_ALIGNMENT", query.c_str());
@@ -170,6 +178,12 @@ int structuresearch(int argc, const char **argv, const Command &command) {
             }
             program = tmpDir + "/structureiterativesearch.sh";
             FileUtil::writeFile(program, structureiterativesearch_sh, structureiterativesearch_sh_len);
+        }
+        // the profiles built from a structure query have its own sequence at their center; a profile query (e.g. ModernProst)
+        // has a predicted one, so only its 12-state e-value composition is recovered from the profile scores
+        if (par.PARAM_EVALUE_12ST_PROFILE_COMP.wasSet == false
+            && Parameters::isEqualDbtype(FileUtil::parseDbType(query.c_str()), Parameters::DBTYPE_HMM_PROFILE) == false) {
+            par.evalue12StProfileComp = 0;
         }
         for (int i = 0; i < par.numIterations; i++) {
             if (i == (par.numIterations - 1)) {

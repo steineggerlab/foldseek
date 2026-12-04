@@ -2,6 +2,7 @@
 #include "Command.h"
 #include "Debug.h"
 #include "mat3di.out.h"
+#include "mat12st.out.h"
 
 const int LocalParameters::DBTYPE_CA_ALPHA = 101;
 const int LocalParameters::DBTYPE_TMSCORE = 102;
@@ -13,7 +14,19 @@ LocalParameters::LocalParameters() :
         PARAM_TMALIGN_HIT_ORDER(PARAM_TMALIGN_HIT_ORDER_ID,"--tmalign-hit-order", "TMalign hit order", "order hits by 0: (qTM+tTM)/2, 1: qTM, 2: tTM, 3: min(qTM,tTM) 4: max(qTM,tTM)",typeid(int), (void *) &tmAlignHitOrder, "^[0-4]{1}$"),
         PARAM_LDDT_THRESHOLD(PARAM_LDDT_THRESHOLD_ID,"--lddt-threshold", "LDDT threshold", "accept alignments with a lddt > thr [0.0,1.0]",typeid(float), (void *) &lddtThr, "^0(\\.[0-9]+)?|1(\\.0+)?$"),
         PARAM_SORT_BY_STRUCTURE_BITS(PARAM_SORT_BY_STRUCTURE_BITS_ID,"--sort-by-structure-bits", "Sort by structure bit score", "sort by bits*sqrt(alnlddt*alntmscore)",typeid(int), (void *) &sortByStructureBits, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_RESCORE(PARAM_STANDIN_RESCORE_ID, "--standin-rescore", "Rescore with a stand-in structure", "Rank hits by bits*TM-score to a stand-in structure, the best hit (E-value < 1) of each query region\n0: off\n1: for queries without C-alpha coordinates, if the target has them\n2: always (instead of --sort-by-structure-bits)", typeid(int), (void *) &standinRescore, "^[0-2]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_SCORE(PARAM_STANDIN_SCORE_ID, "--standin-score", "Stand-in score", "Score of a hit against its stand-in for --standin-rescore\n0: TM-score\n1: lDDT\n2: sqrt(TM-score*lDDT)", typeid(int), (void *) &standinScore, "^[0-2]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_MAX_EVALUE(PARAM_STANDIN_MAX_EVALUE_ID, "--standin-max-evalue", "Stand-in E-value", "--standin-rescore: maximum E-value of a hit to become a stand-in", typeid(double), (void *) &standinMaxEvalue, "^([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)|[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_NEW_REGION(PARAM_STANDIN_NEW_REGION_ID, "--standin-new-region", "Stand-in new region", "--standin-rescore: a hit starts a new query region if less than this fraction of its aligned query residues is covered by earlier stand-ins [0.0,1.0]", typeid(float), (void *) &standinNewRegion, "^0(\\.[0-9]+)?|1(\\.0+)?$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_MIN_SHARED(PARAM_STANDIN_MIN_SHARED_ID, "--standin-min-shared", "Stand-in min shared residues", "--standin-rescore: hits sharing fewer query residues with the stand-ins of their region get the fallback", typeid(int), (void *) &standinMinShared, "^[0-9]+$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_FALLBACK(PARAM_STANDIN_FALLBACK_ID, "--standin-fallback", "Stand-in fallback", "--standin-rescore: score of hits without enough shared residues\n0: median of the query's hits\n1: unchanged (factor 1)\n2: nearest stand-in anyway", typeid(int), (void *) &standinFallback, "^[0-2]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_NORM(PARAM_STANDIN_NORM_ID, "--standin-norm", "Stand-in normalisation", "--standin-rescore: normalise the stand-in score by\n0: the hit's aligned query residues\n1: the shared residues only", typeid(int), (void *) &standinNorm, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_PER_REGION(PARAM_STANDIN_PER_REGION_ID, "--standin-per-region", "Stand-ins per region", "--standin-rescore: number of stand-ins per query region; a hit's score is the mean over them", typeid(int), (void *) &standinPerRegion, "^[1-9][0-9]*$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_STANDIN_EXPONENT(PARAM_STANDIN_EXPONENT_ID, "--standin-exponent", "Stand-in exponent", "--standin-rescore: hits are multiplied by the stand-in score to this power", typeid(float), (void *) &standinExponent, "^[0-9]*(\\.[0-9]+)?$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_MASK_BFACTOR_THRESHOLD(PARAM_MASK_BFACTOR_THRESHOLD_ID,"--mask-bfactor-threshold", "Mask b-factor threshold", "mask residues for seeding if b-factor < thr [0,100]",typeid(float), (void *) &maskBfactorThreshold, "^[0-9]*(\\.[0-9]+)?$"),
+        PARAM_PROFILE_LOWCONF_MEMBERS(PARAM_PROFILE_LOWCONF_MEMBERS_ID,"--profile-lowconf-members", "Gap low-confidence member residues", "result2profile: member residues that are lowercase in the TARGET amino-acid db (pLDDT below --mask-bfactor-threshold at createdb) do not contribute to the profile\n0: off\n1: on", typeid(int), (void *) &profileLowconfMembers, "^[0-1]{1}$", MMseqsParameter::COMMAND_PROFILE),
+        PARAM_LOWCONF_MEMBER_MAX(PARAM_LOWCONF_MEMBER_MAX_ID,"--lowconf-member-max", "Max low-confidence fraction of a member", "with --profile-lowconf-members 1: drop a member whose aligned residues are more than this fraction low-confidence [0.0,1.0]", typeid(float), (void *) &lowconfMemberMax, "^0(\\.[0-9]+)?|1(\\.0+)?$", MMseqsParameter::COMMAND_PROFILE | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_PROFILE_LOWCONF_QUERY(PARAM_PROFILE_LOWCONF_QUERY_ID,"--profile-lowconf-query", "Zero low-confidence query columns", "result2profile: zero the 3Di and 12-state profile columns at query residues that are lowercase in the QUERY amino-acid db (pLDDT below --mask-bfactor-threshold at createdb)\n0: off\n1: on", typeid(int), (void *) &profileLowconfQuery, "^[0-1]{1}$", MMseqsParameter::COMMAND_PROFILE),
         PARAM_ALIGNMENT_TYPE(PARAM_ALIGNMENT_TYPE_ID,"--alignment-type", "Alignment type", "How to compute the alignment:\n0: 3di alignment\n1: TM alignment\n2: 3Di+AA\n3: LoL alignmnet",typeid(int), (void *) &alignmentType, "^[0-3]{1}$"),
         PARAM_CHAIN_NAME_MODE(PARAM_CHAIN_NAME_MODE_ID,"--chain-name-mode", "Chain name mode", "Add chain to name:\n0: auto\n1: always add\n",typeid(int), (void *) &chainNameMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_MODEL_NAME_MODE(PARAM_MODEL_NAME_MODE_ID,"--model-name-mode", "Model name mode", "Add model to name:\n0: auto\n1: always add\n",typeid(int), (void *) &modelNameMode, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
@@ -39,6 +52,8 @@ LocalParameters::LocalParameters() :
         PARAM_PDB_OUTPUT_MODE(PARAM_PDB_OUTPUT_MODE_ID, "--pdb-output-mode", "PDB output mode", "PDB output mode:\n0: Single multi-model PDB file\n1: One PDB file per chain\n2: One PDB file per complex", typeid(int), (void *) &pdbOutputMode, "^[0-2]{1}$", MMseqsParameter::COMMAND_MISC),
         PARAM_PDB_OUTPUT_FORMAT(PARAM_PDB_OUTPUT_FORMAT_ID, "--pdb-output-format", "PDB output format", "Format of output structures:\n0: PDB\n1: mmCIF (keeps multi-character chain names)", typeid(int), (void *) &pdbOutputFormat, "^[0-1]{1}$", MMseqsParameter::COMMAND_MISC),
         PARAM_PROSTT5_MODEL(PARAM_PROSTT5_MODEL_ID, "--prostt5-model", "Path to ProstT5", "Path to ProstT5 model", typeid(std::string), (void *) &prostt5Model, "^.*$", MMseqsParameter::COMMAND_COMMON),
+        PARAM_MODERNPROST_MODEL(PARAM_MODERNPROST_MODEL_ID, "--modernprost-model", "Path to ModernProst", "Path to ModernProst model (predicts 3Di and 12-state profiles)", typeid(std::string), (void *) &modernprostModel, "^.*$", MMseqsParameter::COMMAND_COMMON),
+        PARAM_MODERNPROST_BATCH(PARAM_MODERNPROST_BATCH_ID, "--modernprost-batch", "ModernProst batch size", "Sequences per ModernProst forward pass (length-sorted; the residue budget can close a batch earlier)", typeid(int), (void *) &modernprostBatch, "^[1-9]{1}[0-9]*$", MMseqsParameter::COMMAND_COMMON),
 	    PARAM_DISTANCE_THRESHOLD(PARAM_DISTANCE_THRESHOLD_ID, "--distance-threshold", "Interface distance threshold", "Residues with C-alpha below this threshold will be part of interface", typeid(float), (void *) &distanceThreshold, "^[0-9]*(\\.[0-9]+)?$"),
         PARAM_MIN_INTERFACE_RESIDUE_PER_CHAIN(PARAM_MIN_INTERFACE_RESIDUE_PER_CHAIN_ID, "--min-interface-residues-perchain", "Minimum number of interface residues per chain","save dimer/interface if there are N numbers of residues per chain" ,typeid(int), (void *) &minResidueNum, "^[0-9]{1}[0-9]*$"),
         PARAM_MULTIMER_TM_THRESHOLD(PARAM_MULTIMER_TM_THRESHOLD_ID,"--multimer-tm-threshold", "whole structure's TMscore threshold", "accept alignments with a multimer tmsore > thr [0.0,1.0]",typeid(float), (void *) &filtMultTmThr, "^0(\\.[0-9]+)?|1(\\.0+)?$"),
@@ -50,7 +65,12 @@ LocalParameters::LocalParameters() :
         PARAM_STRUCTTY_MODE(PARAM_STRUCTTY_MODE_ID, "--structty-mode", "StrucTTY color mode", "Color mode for the StrucTTY viewer:\n0: protein\n1: chain\n2: rainbow\n3: plddt\n4: interface\n5: conservation\n6: align\n7: align-fs\n8: align-near", typeid(int), (void *) &structtyMode, "^[0-8]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_STRUCTTY_SS(PARAM_STRUCTTY_SS_ID, "--structty-ss", "StrucTTY secondary structure", "Show secondary structure (helix/sheet) in the StrucTTY viewer", typeid(bool), (void *) &structtyShowStructure, "", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
         PARAM_CANDIDATE_SEEDS(PARAM_CANDIDATE_SEEDS_ID, "--candidate-seeds", "Candidate seeds", "Number of candidate seeds to consider for expansion", typeid(int), (void *) &candidateSeeds, "^([1-9][0-9]?|100)$"),
-        PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$")
+        PARAM_REFINE_SEEDS(PARAM_REFINE_SEEDS_ID, "--refine-seeds", "Refine seeds", "Whether to refine seeds by re-aligning top candidate seeds and picking the best one for expansion", typeid(int), (void *) &refineSeeds, "^([1-9][0-9]?|100)$"),
+        PARAM_SUBMAT_12ST_SCALE(PARAM_SUBMAT_12ST_SCALE_ID, "--submat-12st-scale", "12st substitution matrix scale", "Scaling factor for 12st substitution matrix", typeid(float), (void *) &submat12stScale, "^[0-9]*(\\.[0-9]+)?$"),
+        PARAM_SS_12ST(PARAM_SS_12ST_ID, "--ss-12st", "Include 12-state alphabet", "Include 12-state structural alphabet in _ss database:\n0: disable\n1: enable", typeid(bool), (void *) &useAuxScoring, ""),
+        PARAM_USE_REVERSE_SCORE(PARAM_USE_REVERSE_SCORE_ID, "--use-reverse-score", "Use reverse score", "Subtract reverse alignment score from forward score:\n0: disable\n1: enable", typeid(int), (void *) &useReverseScore, "^[0-1]{1}$"),
+        PARAM_EVALUE_NN_MODE(PARAM_EVALUE_NN_MODE_ID, "--evalue-nn-mode", "E-value NN mode", "0: auto (2 when the 12-state alphabet is used, else 1)\n1: Foldseek 1 NN (3Di composition)\n2: Foldseek 2 NN (3Di+12-state composition, query and target)", typeid(int), (void *) &evalueNNMode, "^[0-2]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT),
+        PARAM_EVALUE_12ST_PROFILE_COMP(PARAM_EVALUE_12ST_PROFILE_COMP_ID, "--evalue-12st-profile-comp", "12-state e-value profile composition", "Composition source for the 12-state e-value NN (--evalue-nn-mode 2) on profile queries:\n0: center/query sequence\n1: recover from profile scores (iterative search from a structure query uses 0 unless set)", typeid(int), (void *) &evalue12StProfileComp, "^[0-1]{1}$", MMseqsParameter::COMMAND_ALIGN | MMseqsParameter::COMMAND_EXPERT)
         {
     PARAM_ALIGNMENT_MODE.description = "How to compute the alignment:\n0: automatic\n1: only score and end_pos\n2: also start_pos and cov\n3: also seq.id";
     PARAM_ALIGNMENT_MODE.regex = "^[0-3]{1}$";
@@ -94,10 +114,13 @@ LocalParameters::LocalParameters() :
     scoringMatrixFile = MultiParam<NuclAA<std::string>>(NuclAA<std::string>("3di.out", "3di.out"));
     seedScoringMatrixFile = MultiParam<NuclAA<std::string>>(NuclAA<std::string>("3di.out", "3di.out"));
     substitutionMatrices.emplace_back("3di.out", mat3di_out, mat3di_out_len);
+    substitutionMatrices.emplace_back("12st.out", mat12st_out, mat12st_out_len);
 
     // structurecreatedb
     structurecreatedb.push_back(&PARAM_GPU);
     structurecreatedb.push_back(&PARAM_PROSTT5_MODEL);
+    structurecreatedb.push_back(&PARAM_MODERNPROST_MODEL);
+    structurecreatedb.push_back(&PARAM_MODERNPROST_BATCH);
     structurecreatedb.push_back(&PARAM_CHAIN_NAME_MODE);
     structurecreatedb.push_back(&PARAM_MODEL_NAME_MODE);
     structurecreatedb.push_back(&PARAM_WRITE_MAPPING);
@@ -109,6 +132,14 @@ LocalParameters::LocalParameters() :
     structurecreatedb.push_back(&PARAM_WRITE_LOOKUP);
     structurecreatedb.push_back(&PARAM_INPUT_FORMAT);
     structurecreatedb.push_back(&PARAM_INPUT_COMPRESSION_FORMAT);
+    structurecreatedb.push_back(&PARAM_SS_12ST);
+
+    // prefilter
+    prefilter.push_back(&PARAM_SS_12ST);
+
+    // ungappedprefilter
+    ungappedprefilter.push_back(&PARAM_SS_12ST);
+
     // protein chain only
     structurecreatedb.push_back(&PARAM_FILE_INCLUDE);
     structurecreatedb.push_back(&PARAM_FILE_EXCLUDE);
@@ -158,14 +189,33 @@ LocalParameters::LocalParameters() :
     structurerescorediagonal.push_back(&PARAM_TMSCORE_THRESHOLD_MODE);
     structurerescorediagonal.push_back(&PARAM_LDDT_THRESHOLD);
     structurerescorediagonal.push_back(&PARAM_ALIGNMENT_TYPE);
+    structurerescorediagonal.push_back(&PARAM_SS_12ST);
+
+    structurerescorediagonal.push_back(&PARAM_SUBMAT_12ST_SCALE);
+    structurerescorediagonal.push_back(&PARAM_EVALUE_NN_MODE);
+    structurerescorediagonal.push_back(&PARAM_EVALUE_12ST_PROFILE_COMP);
     structurerescorediagonal = combineList(structurerescorediagonal, align);
 
     structurealign.push_back(&PARAM_TMSCORE_THRESHOLD);
     structurealign.push_back(&PARAM_TMSCORE_THRESHOLD_MODE);
     structurealign.push_back(&PARAM_LDDT_THRESHOLD);
     structurealign.push_back(&PARAM_SORT_BY_STRUCTURE_BITS);
+    structurealign.push_back(&PARAM_STANDIN_RESCORE);
+    structurealign.push_back(&PARAM_STANDIN_SCORE);
+    structurealign.push_back(&PARAM_STANDIN_MAX_EVALUE);
+    structurealign.push_back(&PARAM_STANDIN_NEW_REGION);
+    structurealign.push_back(&PARAM_STANDIN_MIN_SHARED);
+    structurealign.push_back(&PARAM_STANDIN_FALLBACK);
+    structurealign.push_back(&PARAM_STANDIN_NORM);
+    structurealign.push_back(&PARAM_STANDIN_PER_REGION);
+    structurealign.push_back(&PARAM_STANDIN_EXPONENT);
     structurealign.push_back(&PARAM_ALIGNMENT_TYPE);
     structurealign.push_back(&PARAM_EXACT_TMSCORE);
+    structurealign.push_back(&PARAM_SUBMAT_12ST_SCALE);
+    structurealign.push_back(&PARAM_SS_12ST);
+    structurealign.push_back(&PARAM_USE_REVERSE_SCORE);
+    structurealign.push_back(&PARAM_EVALUE_NN_MODE);
+    structurealign.push_back(&PARAM_EVALUE_12ST_PROFILE_COMP);
     structurealign = combineList(structurealign, align);
 
     // strucclust
@@ -185,6 +235,7 @@ LocalParameters::LocalParameters() :
     databases.push_back(&PARAM_V);
 
     samplemulambda.push_back(&PARAM_N_SAMPLE);
+    samplemulambda.push_back(&PARAM_USE_REVERSE_SCORE);
     samplemulambda.push_back(&PARAM_THREADS);
     samplemulambda.push_back(&PARAM_V);
 
@@ -215,35 +266,53 @@ LocalParameters::LocalParameters() :
     makepaddeddb.push_back(&PARAM_V);
     makepaddeddb.push_back(&PARAM_CLUSTER_SEARCH);
 
-    //result2structprofile
-    result2structprofile.push_back(&PARAM_SUB_MAT);
-    result2structprofile.push_back(&PARAM_E);
-    result2structprofile.push_back(&PARAM_MASK_PROFILE);
-    result2structprofile.push_back(&PARAM_E_PROFILE);
-    result2structprofile.push_back(&PARAM_NO_COMP_BIAS_CORR);
-    result2structprofile.push_back(&PARAM_NO_COMP_BIAS_CORR_SCALE);
-    result2structprofile.push_back(&PARAM_WG);
-    result2structprofile.push_back(&PARAM_ALLOW_DELETION);
-    result2structprofile.push_back(&PARAM_FILTER_MSA);
-    result2structprofile.push_back(&PARAM_FILTER_MIN_ENABLE);
-    result2structprofile.push_back(&PARAM_FILTER_MAX_SEQ_ID);
-    result2structprofile.push_back(&PARAM_FILTER_QID);
-    result2structprofile.push_back(&PARAM_FILTER_QSC);
-    result2structprofile.push_back(&PARAM_FILTER_COV);
-    result2structprofile.push_back(&PARAM_FILTER_NDIFF);
-    result2structprofile.push_back(&PARAM_PC_MODE);
-    result2structprofile.push_back(&PARAM_PCA);
-    result2structprofile.push_back(&PARAM_PCB);
-    result2structprofile.push_back(&PARAM_PRELOAD_MODE);
-    result2structprofile.push_back(&PARAM_GAP_OPEN);
-    result2structprofile.push_back(&PARAM_GAP_EXTEND);
+    result2structprofilebase.push_back(&PARAM_SUB_MAT);
+    result2structprofilebase.push_back(&PARAM_E);
+    result2structprofilebase.push_back(&PARAM_MASK_PROFILE);
+    result2structprofilebase.push_back(&PARAM_E_PROFILE);
+    result2structprofilebase.push_back(&PARAM_NO_COMP_BIAS_CORR);
+    result2structprofilebase.push_back(&PARAM_NO_COMP_BIAS_CORR_SCALE);
+    result2structprofilebase.push_back(&PARAM_WG);
+    result2structprofilebase.push_back(&PARAM_ALLOW_DELETION);
+    result2structprofilebase.push_back(&PARAM_FILTER_MSA);
+    result2structprofilebase.push_back(&PARAM_FILTER_MIN_ENABLE);
+    result2structprofilebase.push_back(&PARAM_FILTER_MAX_SEQ_ID);
+    result2structprofilebase.push_back(&PARAM_FILTER_QID);
+    result2structprofilebase.push_back(&PARAM_FILTER_QSC);
+    result2structprofilebase.push_back(&PARAM_FILTER_COV);
+    result2structprofilebase.push_back(&PARAM_FILTER_NDIFF);
+    result2structprofilebase.push_back(&PARAM_PC_MODE);
+    result2structprofilebase.push_back(&PARAM_PCA);
+    result2structprofilebase.push_back(&PARAM_PCB);
+    result2structprofilebase.push_back(&PARAM_PRELOAD_MODE);
+    result2structprofilebase.push_back(&PARAM_GAP_OPEN);
+    result2structprofilebase.push_back(&PARAM_GAP_EXTEND);
 #ifdef GAP_POS_SCORING
-    result2structprofile.push_back(&PARAM_GAP_PSEUDOCOUNT);
+    result2structprofilebase.push_back(&PARAM_GAP_PSEUDOCOUNT);
 #endif
-    result2structprofile.push_back(&PARAM_THREADS);
-    result2structprofile.push_back(&PARAM_COMPRESSED);
-    result2structprofile.push_back(&PARAM_V);
-    result2structprofile.push_back(&PARAM_PROFILE_OUTPUT_MODE);
+    result2structprofilebase.push_back(&PARAM_THREADS);
+    result2structprofilebase.push_back(&PARAM_COMPRESSED);
+    result2structprofilebase.push_back(&PARAM_V);
+    result2structprofilebase.push_back(&PARAM_PROFILE_OUTPUT_MODE);
+    result2structprofilebase.push_back(&PARAM_PROFILE_AUX_CHANNEL);
+    //result2structprofile
+    result2structprofile = result2structprofilebase;
+    result2structprofile.push_back(&PARAM_PROFILE_LOWCONF_MEMBERS);
+    result2structprofile.push_back(&PARAM_LOWCONF_MEMBER_MAX);
+    result2structprofile.push_back(&PARAM_PROFILE_LOWCONF_QUERY);
+
+    lowconfquery.push_back(&PARAM_THREADS);
+    lowconfquery.push_back(&PARAM_COMPRESSED);
+    lowconfquery.push_back(&PARAM_V);
+
+    lowconfmembers.push_back(&PARAM_LOWCONF_MEMBER_MAX);
+    lowconfmembers.push_back(&PARAM_THREADS);
+    lowconfmembers.push_back(&PARAM_COMPRESSED);
+    lowconfmembers.push_back(&PARAM_V);
+
+    // add12st
+    add12st.push_back(&PARAM_THREADS);
+    add12st.push_back(&PARAM_V);
 
     //createstructsubdb
     createstructsubdb.push_back(&PARAM_SUBDB_MODE);
@@ -353,6 +422,8 @@ LocalParameters::LocalParameters() :
     easymultimersearchworkflow = combineList(easymultimersearchworkflow, convertalignments);
     easymultimersearchworkflow = combineList(easymultimersearchworkflow, createmultimerreport);
     easymultimersearchworkflow = removeParameter(easymultimersearchworkflow, PARAM_PROSTT5_MODEL);
+    easymultimersearchworkflow = removeParameter(easymultimersearchworkflow, PARAM_MODERNPROST_MODEL);
+    easymultimersearchworkflow = removeParameter(easymultimersearchworkflow, PARAM_MODERNPROST_BATCH);
 #ifdef HAVE_STRUCTTY
     easymultimersearchworkflow.push_back(&PARAM_VIEW_RESULTS);
     easymultimersearchworkflow.push_back(&PARAM_STRUCTTY_MODE);
@@ -388,6 +459,9 @@ LocalParameters::LocalParameters() :
 
     // createdb
     maskBfactorThreshold = 0;
+    profileLowconfMembers = 0;
+    lowconfMemberMax = 0.5;
+    profileLowconfQuery = 0;
     chainNameMode = 0;
     modelNameMode = 0;
     writeMapping = 0;
@@ -400,6 +474,8 @@ LocalParameters::LocalParameters() :
     fileExclude = "^$";
     prostt5SplitLength = 1024;
     prostt5Model = "";
+    modernprostModel = "";
+    modernprostBatch = 8;
     saveResIndex = false;
 
     // search parameter
@@ -410,6 +486,17 @@ LocalParameters::LocalParameters() :
     lddtThr = 0.0;
     evalThr = 10;
     sortByStructureBits = 1;
+    standinRescore = 1;
+    standinScore = 0;
+    standinMaxEvalue = 1.0;
+    standinNewRegion = 0.5f;
+    standinMinShared = 10;
+    standinFallback = 0;
+    standinNorm = 0;
+    standinPerRegion = 1;
+    standinExponent = 1.0f;
+    evalueNNMode = EVALUE_NN_MODE_AUTO;
+    evalue12StProfileComp = 1;
     clusterSearch = 0;
     minDiagScoreThr = 30;
     minAssignedChainsThreshold = 0.0;
@@ -452,6 +539,15 @@ LocalParameters::LocalParameters() :
     structtyworkflow.push_back(&PARAM_THREADS);
     structtyworkflow.push_back(&PARAM_V);
 
+    // 12st substitution matrix scale
+    submat12stScale = 2.1;
+
+    // include 12-state alphabet in _ss database and use for scoring
+    useAuxScoring = false;
+
+    // subtract reverse alignment score from forward score
+    useReverseScore = 1;
+
     citations.emplace(CITATION_FOLDSEEK, "van Kempen, M., Kim, S.S., Tumescheit, C., Mirdita, M., Lee, J., Gilchrist, C.L.M., Söding, J., and Steinegger, M. Fast and accurate protein structure search with Foldseek. Nature Biotechnology, doi:10.1038/s41587-023-01773-0 (2023)");
     citations.emplace(CITATION_FOLDSEEK_MULTIMER, "Kim, W., Mirdita, M., Levy Karin, E., Gilchrist, C.L.M., Schweke, H., Söding, J., Levy, E., and Steinegger, M. Rapid and sensitive protein complex alignment with Foldseek-Multimer. Nature Methods, doi:10.1038/s41592-025-02593-7 (2025)");
     citations.emplace(CITATION_PROSTT5, "Heinzinger, M., Weissenow, K., Gomez Sanchez, J., Henkel, A., Mirdita, M., Steinegger, M., and Burkhard, R. Bilingual Language Model for Protein Sequence and Structure. NAR Genomics and Bioinformatics, doi:10.1093/nargab/lqae150 (2024)");
@@ -460,7 +556,7 @@ LocalParameters::LocalParameters() :
     citations.emplace(CITATION_STRUCTTY, "Jang, L.S., Cha, S., and Steinegger, M. StrucTTY: An Interactive, Terminal-Native Protein Structure Viewer. bioRxiv, doi:10.64898/2026.03.17.712308 (2026)");
     
     //rewrite param vals.
-    PARAM_FORMAT_OUTPUT.description = "Choose comma separated list of output columns from: query,target,evalue,gapopen,pident,fident,nident,qstart,qend,qlen\ntstart,tend,tlen,alnlen,raw,bits,cigar,qseq,tseq,q3di,t3di,qheader,theader,qaln,taln,q3dialn,t3dialn,mismatch,qcov,tcov\nqset,qsetid,tset,tsetid,taxid,taxname,taxlineage,\nlddt,lddtfull,qca,tca,t,u,qtmscore,ttmscore,alntmscore,rmsd,prob\ncomplexqtmscore,complexttmscore,complexu,complext,qcomplexcoverage,tcomplexcoverage,qchaintms,tchaintms,qchains,tchains,interfacelddt,complexassignid\nqkey,tkey\n";
+    PARAM_FORMAT_OUTPUT.description = "Choose comma separated list of output columns from: query,target,evalue,gapopen,pident,fident,nident,qstart,qend,qlen\ntstart,tend,tlen,alnlen,raw,bits,cigar,qseq,tseq,q3di,t3di,q12st,t12st,qheader,theader,qaln,taln,q3dialn,t3dialn,mismatch,qcov,tcov\nqset,qsetid,tset,tsetid,taxid,taxname,taxlineage,\nlddt,lddtfull,qca,tca,t,u,qtmscore,ttmscore,alntmscore,rmsd,prob\ncomplexqtmscore,complexttmscore,complexu,complext,qcomplexcoverage,tcomplexcoverage,qchaintms,tchaintms,qchains,tchains,interfacelddt,complexassignid\nqkey,tkey\n";
 
     // allow higher values for GGML debug trace
     PARAM_V.regex = "^[0-4]{1}$";
@@ -495,12 +591,15 @@ std::vector<int> LocalParameters::getOutputFormat(
         else if (outformatSplit[i].compare("tend") == 0){ code = Parameters::OUTFMT_TEND;}
         else if (outformatSplit[i].compare("tlen") == 0){ code = Parameters::OUTFMT_TLEN;}
         else if (outformatSplit[i].compare("alnlen") == 0){ code = Parameters::OUTFMT_ALNLEN;}
+        else if (outformatSplit[i].compare("raw") == 0){ needSequences = true; code = Parameters::OUTFMT_RAW;}
         else if (outformatSplit[i].compare("bits") == 0){ code = Parameters::OUTFMT_BITS;}
         else if (outformatSplit[i].compare("cigar") == 0){ needBacktrace = true; code = Parameters::OUTFMT_CIGAR;}
         else if (outformatSplit[i].compare("qseq") == 0){ needSequences = true; code = Parameters::OUTFMT_QSEQ;}
         else if (outformatSplit[i].compare("tseq") == 0){ needSequences = true; code = Parameters::OUTFMT_TSEQ;}
         else if (outformatSplit[i].compare("q3di") == 0) { need3Di = true; code = LocalParameters::OUTFMT_Q3DI; }
         else if (outformatSplit[i].compare("t3di") == 0) { need3Di = true; code = LocalParameters::OUTFMT_T3DI; }
+        else if (outformatSplit[i].compare("q12st") == 0) { need3Di = true; code = LocalParameters::OUTFMT_Q12ST; }
+        else if (outformatSplit[i].compare("t12st") == 0) { need3Di = true; code = LocalParameters::OUTFMT_T12ST; }
         else if (outformatSplit[i].compare("qheader") == 0){ needFullHeaders = true; code = Parameters::OUTFMT_QHEADER;}
         else if (outformatSplit[i].compare("theader") == 0){ needFullHeaders = true; code = Parameters::OUTFMT_THEADER;}
         else if (outformatSplit[i].compare("qaln") == 0){ needBacktrace = true; needSequences = true; code = Parameters::OUTFMT_QALN;}
@@ -542,6 +641,7 @@ std::vector<int> LocalParameters::getOutputFormat(
         else if (outformatSplit[i].compare("qchains")==0 ){code=LocalParameters::OUTFMT_COMPLEX_QNAME;}
         else if (outformatSplit[i].compare("tchains")==0 ){code=LocalParameters::OUTFMT_COMPLEX_TNAME;}
         else if (outformatSplit[i].compare("interfacelddt")==0 ){code=LocalParameters::OUTFMT_INTERFACE_LDDT;}
+        else if (outformatSplit[i].compare("gscore") == 0) { needSequences = true; needQCa = true; needTCa = true; needLDDT = true; needBacktrace = true; code = LocalParameters::OUTFMT_GSCORE; }
         else if (outformatSplit[i].compare("qkey")==0 ){code=LocalParameters::OUTFMT_QKEY;}
         else if (outformatSplit[i].compare("tkey")==0 ){code=LocalParameters::OUTFMT_TKEY;}
         else {

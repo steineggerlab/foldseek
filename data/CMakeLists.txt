@@ -11,8 +11,10 @@ set(COMPILED_RESOURCES
         structurerbh.sh
         structdatabases.sh
         mat3di.out
+        mat12st.out
         encoder_weights_3di.kerasify
         evalue_nn.kerasify
+        evalue_12st_nn.kerasify
         main.js
         vendor.js.zst
         makepaddeddb.sh
