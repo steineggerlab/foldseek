@@ -107,7 +107,10 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
     # Foldseek: skip the FlashAttention kernels without GGML_CUDA_FA and the quantized matmul kernels with GGML_CUDA_FORCE_CUBLAS
-    if (GGML_CUDA_FA)
+    if (GGML_CUDA_FA AND GGML_CUDA_FA_D32_ONLY)
+        # head size 32 only: its tile instance here, its MMA instances in fattn-mma-f16-d32.cu
+        list(APPEND GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/template-instances/fattn-tile-instance-dkq32-dv32.cu")
+    elseif (GGML_CUDA_FA)
         file(GLOB   SRCS "template-instances/fattn-tile*.cu")
         list(APPEND GGML_SOURCES_CUDA ${SRCS})
         file(GLOB   SRCS "template-instances/fattn-mma*.cu")
@@ -145,6 +148,10 @@ if (CUDAToolkit_FOUND)
 
     if (NOT GGML_CUDA_FA)
         add_compile_definitions(GGML_CUDA_NO_FA)
+    endif()
+
+    if (GGML_CUDA_FA_D32_ONLY)
+        add_compile_definitions(GGML_CUDA_FA_D32_ONLY)
     endif()
 
     if (GGML_CUDA_NO_PEER_COPY)
