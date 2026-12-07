@@ -3,7 +3,12 @@
 #include "CommandDeclarations.h"
 #include "LocalCommandDeclarations.h"
 #include "LocalParameters.h"
+#include "Sequence.h"
+#include "structureto12st.h"
 #include "structdatabases.sh.h"
+
+static unsigned char remap3Di[256];
+static unsigned char remapAux[256];
 
 LocalParameters& localPar = LocalParameters::getLocalInstance();
 void updateValdiation() {
@@ -11,6 +16,28 @@ void updateValdiation() {
     DbValidator::allDb.push_back(LocalParameters::DBTYPE_TMSCORE);
     DbValidator::allDbAndFlat.push_back(LocalParameters::DBTYPE_CA_ALPHA);
     DbValidator::allDbAndFlat.push_back(LocalParameters::DBTYPE_TMSCORE);
+
+    // Register 3Di+12St sequence splitter for prefilter dual scoring
+    for (int i = 0; i < 256; i++) {
+        remap3Di[i]  = static_cast<unsigned char>(i / Alphabet12St::STATE_CNT);
+        remapAux[i] = static_cast<unsigned char>(i % Alphabet12St::STATE_CNT);
+    }
+    remap3Di[Alphabet12St::PACKED_X] = Alphabet12St::X_NUM;
+    remapAux[Alphabet12St::PACKED_X] = Alphabet12St::X_NUM;
+    // Find the embedded 12st matrix data (already registered by LocalParameters)
+    const unsigned char *auxMatData = NULL;
+    unsigned int auxMatDataLen = 0;
+    for (size_t i = 0; i < localPar.substitutionMatrices.size(); i++) {
+        if (localPar.substitutionMatrices[i].name == "12st.out") {
+            auxMatData = localPar.substitutionMatrices[i].subMatData;
+            auxMatDataLen = localPar.substitutionMatrices[i].subMatDataLen;
+            break;
+        }
+    }
+    Sequence::registerAuxSplit(Parameters::DBTYPE_EXTENDED_AUX_SEQ,
+                               remap3Di, remapAux, auxMatData, auxMatDataLen,
+                               Alphabet12St::STATE_CNT);
+    Sequence::auxProfileSuffix = "12";
 }
 void (*validatorUpdate)(void) = updateValdiation;
 
@@ -28,7 +55,10 @@ std::vector<Command> foldseekCommands = {
                 "foldseek createdb examples/ DB --file-include \"pdb.gz$\"\n"
                 "# Predict 3Di sequences from an amino acid FASTA file using ProstT5\n"
                 "foldseek databases ProstT5 weights tmp\n"
-                "foldseek createdb QUERY.fasta DB --prostt5-model weights\n\n",
+                "foldseek createdb QUERY.fasta DB --prostt5-model weights\n"
+                "# Predict 3Di and 12-state profiles from an amino acid FASTA file using ModernProst\n"
+                "foldseek databases ModernProst weights tmp\n"
+                "foldseek createdb QUERY.fasta DB --modernprost-model weights\n\n",
                 "Martin Steinegger <martin.steinegger@snu.ac.kr>",
                 "<i:directory|.tsv>|<i:PDB|mmCIF[.gz]|tar[.gz]|DB> ... <i:PDB|mmCIF[.gz]|tar|DB> <o:sequenceDB>",
                 CITATION_FOLDSEEK | CITATION_PROSTT5, {{"PDB|mmCIF[.gz]|stdin|tar[.gz]|DB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA | DbType::VARIADIC,
@@ -301,6 +331,30 @@ std::vector<Command> foldseekCommands = {
                 "<i:sequenceDB> <tmpDir>",
                 CITATION_SERVER | CITATION_FOLDSEEK,{{"sequenceDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA|DbType::NEED_HEADER, &DbValidator::sequenceDb },
                                            {"tmpDir", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::directory }}},
+        {"lowconfquery",         lowconfquery,   &localPar.lowconfquery,       COMMAND_HIDDEN,
+                "Mask profile columns or packed 3Di+12-state residues at low-pLDDT (lowercase) query residues",
+                NULL,
+                "",
+                "<i:queryDB> <i:profileDB|3Di12stDB> <o:profileDB|3Di12stDB>",
+                CITATION_FOLDSEEK, {{"queryDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb },
+                                    {"profileDB|3Di12stDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::allDb },
+                                    {"profileDB|3Di12stDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::allDb }}},
+        {"lowconfmembers",       lowconfmembers, &localPar.lowconfmembers,     COMMAND_HIDDEN,
+                "Gap low-pLDDT (lowercase) target residues in an alignment DB before result2profile",
+                NULL,
+                "",
+                "<i:targetDB> <i:alignmentDB> <o:alignmentDB>",
+                CITATION_FOLDSEEK, {{"targetDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb },
+                                    {"alignmentDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::alignmentDb },
+                                    {"alignmentDB", DbType::ACCESS_MODE_OUTPUT, DbType::NEED_DATA, &DbValidator::alignmentDb }}},
+        {"add12st",              add12st,       &localPar.add12st,             COMMAND_DATABASE_CREATION,
+                "Update database to the current Foldseek format",
+                "Moves db_ss to db_ss_old and creates a new db_ss with combined 3Di and 12-state alphabet.\n"
+                "Reconstructs backbone from CA coordinates using PULCHRA to predict 12-state sequences.\n"
+                "foldseek add12st db\n\n",
+                "Michel van Kempen",
+                "<i:structureDB>",
+                CITATION_FOLDSEEK, {{"structureDB", DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, &DbValidator::sequenceDb }}},
         {"createclusearchdb", createclusearchdb,   &localPar.createclusearchdb,      COMMAND_DATABASE_CREATION,
                 "Build a searchable cluster database allowing for faster searches",
                 "# cluster database and build a searchable db\n"
@@ -582,7 +636,10 @@ std::vector<Command> foldseekCommands = {
                 CITATION_FOLDSEEK_MULTIMER, {{"",DbType::ACCESS_MODE_INPUT, DbType::NEED_DATA, NULL}}}
 };
 
-std::vector<KmerThreshold> externalThreshold = { {Parameters::DBTYPE_AMINO_ACIDS, 7, 197.0, 11.22}};
+std::vector<KmerThreshold> externalThreshold = {
+        {Parameters::DBTYPE_AMINO_ACIDS, 7, 197.0, 11.22},
+        {Parameters::DBTYPE_HMM_PROFILE, 6, 116.55, 3.6364, true}
+};
 
 std::vector<DatabaseDownload> externalDownloads = {
         {
@@ -670,6 +727,14 @@ std::vector<DatabaseDownload> externalDownloads = {
                 "Protein language model to predict 3Di directly from sequence.",
                 "Heinzinger et al. Bilingual language model for protein sequence and structure. NAR Genomics and Bioinformatics, lqae150 (2024)",
                 "https://huggingface.co/Rostlab/ProstT5",
+                false, Parameters::DBTYPE_AMINO_ACIDS, structdatabases_sh, structdatabases_sh_len,
+                {}
+        },
+        {
+                "ModernProst",
+                "Protein language model to predict 3Di and 12-state profiles directly from sequence.",
+                "",
+                "",
                 false, Parameters::DBTYPE_AMINO_ACIDS, structdatabases_sh, structdatabases_sh_len,
                 {}
         },

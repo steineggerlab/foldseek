@@ -51,6 +51,10 @@ public:
     static const int STRUCTTY_MODE_ALIGN_FS = 7;
     static const int STRUCTTY_MODE_ALIGN_NEAR = 8;
 
+    static const int EVALUE_NN_MODE_AUTO = 0;
+    static const int EVALUE_NN_MODE_3DI = 1;
+    static const int EVALUE_NN_MODE_3DI_12ST = 2;
+
     static const int TMSCORE_THRESHOLD_MODE_ALIGNMENT = 0;
     static const int TMSCORE_THRESHOLD_MODE_QUERY = 1;
     static const int TMSCORE_THRESHOLD_MODE_TARGET = 2;
@@ -104,6 +108,9 @@ public:
     static const int OUTFMT_INTERFACE_LDDT =66;
     static const int OUTFMT_COMPLEX_QNAME = 67;
     static const int OUTFMT_COMPLEX_TNAME = 68;
+    static const int OUTFMT_GSCORE = 71;
+    static const int OUTFMT_Q12ST = 72;
+    static const int OUTFMT_T12ST = 73;
 
     static const int COORD_STORE_MODE_CA_FLOAT = 1;
     static const int COORD_STORE_MODE_CA_DIFF  = 2;
@@ -154,6 +161,7 @@ public:
     std::vector<MMseqsParameter *> expandmultimer;
     std::vector<MMseqsParameter *> convert2pdb;
     std::vector<MMseqsParameter *> makepaddeddb;
+    std::vector<MMseqsParameter *> result2structprofilebase;
     std::vector<MMseqsParameter *> result2structprofile;
     std::vector<MMseqsParameter *> createstructsubdb;
     std::vector<MMseqsParameter *> createstructinterfacedb;
@@ -166,13 +174,28 @@ public:
     std::vector<MMseqsParameter *> interfacesearchworkflow;
     std::vector<MMseqsParameter *> easyinterfacesearchworkflow;
     std::vector<MMseqsParameter *> structtyworkflow;
+    std::vector<MMseqsParameter *> add12st;
+    std::vector<MMseqsParameter *> lowconfmembers;
+    std::vector<MMseqsParameter *> lowconfquery;
 
     PARAMETER(PARAM_TMSCORE_THRESHOLD)
     PARAMETER(PARAM_TMSCORE_THRESHOLD_MODE)
     PARAMETER(PARAM_TMALIGN_HIT_ORDER)
     PARAMETER(PARAM_LDDT_THRESHOLD)
     PARAMETER(PARAM_SORT_BY_STRUCTURE_BITS)
+    PARAMETER(PARAM_STANDIN_RESCORE)
+    PARAMETER(PARAM_STANDIN_SCORE)
+    PARAMETER(PARAM_STANDIN_MAX_EVALUE)
+    PARAMETER(PARAM_STANDIN_NEW_REGION)
+    PARAMETER(PARAM_STANDIN_MIN_SHARED)
+    PARAMETER(PARAM_STANDIN_FALLBACK)
+    PARAMETER(PARAM_STANDIN_NORM)
+    PARAMETER(PARAM_STANDIN_PER_REGION)
+    PARAMETER(PARAM_STANDIN_EXPONENT)
     PARAMETER(PARAM_MASK_BFACTOR_THRESHOLD)
+    PARAMETER(PARAM_PROFILE_LOWCONF_MEMBERS)
+    PARAMETER(PARAM_LOWCONF_MEMBER_MAX)
+    PARAMETER(PARAM_PROFILE_LOWCONF_QUERY)
     PARAMETER(PARAM_ALIGNMENT_TYPE)
     PARAMETER(PARAM_CHAIN_NAME_MODE)
     PARAMETER(PARAM_MODEL_NAME_MODE)
@@ -198,6 +221,8 @@ public:
     PARAMETER(PARAM_PDB_OUTPUT_MODE)
     PARAMETER(PARAM_PDB_OUTPUT_FORMAT)
     PARAMETER(PARAM_PROSTT5_MODEL)
+    PARAMETER(PARAM_MODERNPROST_MODEL)
+    PARAMETER(PARAM_MODERNPROST_BATCH)
     PARAMETER(PARAM_DISTANCE_THRESHOLD)
     PARAMETER(PARAM_MIN_INTERFACE_RESIDUE_PER_CHAIN)
     PARAMETER(PARAM_MULTIMER_TM_THRESHOLD)
@@ -210,13 +235,30 @@ public:
     PARAMETER(PARAM_STRUCTTY_SS)
     PARAMETER(PARAM_CANDIDATE_SEEDS)
     PARAMETER(PARAM_REFINE_SEEDS)
+    PARAMETER(PARAM_SUBMAT_12ST_SCALE)
+    PARAMETER(PARAM_SS_12ST)
+    PARAMETER(PARAM_USE_REVERSE_SCORE)
+    PARAMETER(PARAM_EVALUE_NN_MODE)
+    PARAMETER(PARAM_EVALUE_12ST_PROFILE_COMP)
 
     float tmScoreThr;
     int tmScoreThrMode;
     int tmAlignHitOrder;
     float lddtThr;
     int sortByStructureBits;
+    int standinRescore;
+    int standinScore;
+    double standinMaxEvalue;
+    float standinNewRegion;
+    int standinMinShared;
+    int standinFallback;
+    int standinNorm;
+    int standinPerRegion;
+    float standinExponent;
     float maskBfactorThreshold;
+    int profileLowconfMembers;
+    float lowconfMemberMax;
+    int profileLowconfQuery;
     int alignmentType;
     int chainNameMode;
     int modelNameMode;
@@ -243,6 +285,8 @@ public:
     float filtChainTmThr;
     float filtInterfaceLddtThr;
     std::string prostt5Model;
+    std::string modernprostModel;
+    int modernprostBatch;
     float distanceThreshold;
     int minResidueNum;
     int prostt5SplitLength;
@@ -253,6 +297,10 @@ public:
     bool structtyShowStructure;
     int candidateSeeds;
     int refineSeeds;
+    float submat12stScale;
+    int useReverseScore;
+    int evalueNNMode;
+    int evalue12StProfileComp;
 
     static std::vector<int> getOutputFormat(
         int formatMode, const std::string &outformat, bool &needSequences, bool &need3Di, bool &needBacktrace, bool &needFullHeaders,
