@@ -18,6 +18,13 @@
 #endif
 #define INTERFACE_THRESHOLD 8
 
+static inline float tmD0(int len) {
+    if (len <= 21) {
+        return 0.5f;
+    }
+    return std::max(0.5f, 1.24f * std::cbrt(len - 15.0f) - 1.8f);
+}
+
 // carrying chainToChainAlignments from the same query and target complex
 struct SearchResult {
     SearchResult() {}
@@ -920,9 +927,12 @@ public:
             }
             // based on t and u, calculate chain tm
             BasicFunction::do_rotation(tchain, tmt, qmatchLen, t, u);
-            float d0 = 1.24*(cbrt(dbChainLengths[qidx]-15)) -1.8;
-            float d02 = d0*d0;
-            float tmScore = 0;
+            float qD0 = tmD0(qChainLengths[qidx]);
+            float dbD0 = tmD0(dbChainLengths[qidx]);
+            float qD02 = qD0*qD0;
+            float dbD02 = dbD0*dbD0;
+            float qTmSum = 0;
+            float dbTmSum = 0;
             for (unsigned int ci=0; ci<qmatchLen; ci++) {
                 float xa_x = assignment.qCaXVec[matchLen + ci];
                 float xa_y = assignment.qCaYVec[matchLen + ci];
@@ -931,11 +941,11 @@ public:
                 float ya_y = tmt.y[ci];
                 float ya_z = tmt.z[ci];
                 float di = BasicFunction::dist(xa_x, xa_y, xa_z, ya_x, ya_y, ya_z);
-                float oneDividedDist = 1/(1+di/d02);
-                tmScore += oneDividedDist;
+                qTmSum += 1/(1+di/qD02);
+                dbTmSum += 1/(1+di/dbD02);
             }
-            float qTmScore = tmScore / qChainLengths[qidx];
-            float dbTmScore = tmScore / dbChainLengths[qidx];
+            float qTmScore = qTmSum / qChainLengths[qidx];
+            float dbTmScore = dbTmSum / dbChainLengths[qidx];
             qTMscores[qidx] = qTmScore;
             dbTMscores[qidx] = dbTmScore;
             matchLen+=qmatchLen;
