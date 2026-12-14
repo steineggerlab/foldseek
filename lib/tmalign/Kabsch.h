@@ -102,6 +102,39 @@ template <class T> void rmatrix (T ev,T r[3][3],T u[3][3]){
 
     T q[4]={a11*a2233_3223-a12*a1233_3123+a13*a1223_3122, -a01*a2233_3223+a12*a0233_3023-a13*a0232_3022,a01*a1233_3123-a11*a0233_3023+a13*a0231_3021,-a01*a1223_3122+a11*a0232_3022-a12*a0231_3021};
 
+    // q above is the first column of adj(A), A = K - ev*I. Every column of adj(A) is proportional to the
+    // quaternion, column j scaled by its component j, and the diagonal entry j by component j squared. The first
+    // column vanishes for rotations by 180 degrees (scalar component 0) and only rounding noise is left, so the
+    // quaternion is taken from the column with the largest diagonal entry (the first one unless another is larger).
+    {
+        const T a[4][4] = {{a00, a01, a02, a03}, {a01, a11, a12, a13}, {a02, a12, a22, a23}, {a03, a13, a23, a33}};
+        // cofactor (row i, column k) of the symmetric 4x4 matrix a
+        auto cofactor = [&a](int i, int k) {
+            int rI[3], cI[3];
+            for (int m = 0, x = 0; m < 4; m++) { if (m != i) rI[x++] = m; }
+            for (int m = 0, x = 0; m < 4; m++) { if (m != k) cI[x++] = m; }
+            const T det = a[rI[0]][cI[0]] * (a[rI[1]][cI[1]] * a[rI[2]][cI[2]] - a[rI[1]][cI[2]] * a[rI[2]][cI[1]])
+                        - a[rI[0]][cI[1]] * (a[rI[1]][cI[0]] * a[rI[2]][cI[2]] - a[rI[1]][cI[2]] * a[rI[2]][cI[0]])
+                        + a[rI[0]][cI[2]] * (a[rI[1]][cI[0]] * a[rI[2]][cI[1]] - a[rI[1]][cI[1]] * a[rI[2]][cI[0]]);
+            return ((i + k) % 2) ? -det : det;
+        };
+        int best = 0;
+        T bestDiag = (q[0] < 0) ? -q[0] : q[0];
+        for (int j = 1; j < 4; j++) {
+            const T c = cofactor(j, j);
+            const T absC = (c < 0) ? -c : c;
+            if (absC > bestDiag) {
+                bestDiag = absC;
+                best = j;
+            }
+        }
+        if (best != 0) {
+            for (int k = 0; k < 4; k++) {
+                q[k] = cofactor(best, k);
+            }
+        }
+    }
+
     T invlen2q=1.0f/(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
     T aj=q[0]*q[0]*invlen2q;
     T xj=q[1]*q[1]*invlen2q;
