@@ -12,6 +12,7 @@
 #include "FileUtil.h"
 #include "LDDT.h"
 #include <map>
+#include <algorithm>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -69,6 +70,97 @@ struct SearchResult {
     }
 };
 
+static inline float lddtDist2(const float *a, const float *b) {
+    float D2 = 0;
+    for (int i = 0; i < 3; i++) {
+        D2 += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    return D2;
+}
+
+static LDDTCalculator::LDDTScoreResult computeUngappedLddtSparse(unsigned int len, const float *qx, const float *qy, const float *qz,
+                                                                  const float *tx, const float *ty, const float *tz) {
+    const float CUTOFF = LDDTCalculator::CUTOFF;
+    const float CUTOFF_SQUARED = LDDTCalculator::CUTOFF_SQUARED;
+    std::vector<float> qBuf((size_t) len * 3), tBuf((size_t) len * 3);
+    std::vector<float *> qRows(len), tRows(len);
+    for (unsigned int i = 0; i < len; i++) {
+        qBuf[i * 3] = qx[i]; qBuf[i * 3 + 1] = qy[i]; qBuf[i * 3 + 2] = qz[i];
+        tBuf[i * 3] = tx[i]; tBuf[i * 3 + 1] = ty[i]; tBuf[i * 3 + 2] = tz[i];
+        qRows[i] = &qBuf[i * 3];
+        tRows[i] = &tBuf[i * 3];
+    }
+    float **queryCoordinates = qRows.data();
+    LDDTCalculator::Grid grid(queryCoordinates, len);
+
+    std::vector<float> norm(len, 0.0f);
+    for (size_t b = 0; b < grid.box_index.size(); b++) {
+        std::tuple<int, int, int> c = grid.box_index[b].first;
+        std::pair<size_t, size_t> members = grid.box_index[b].second;
+        for (int ox = -2; ox <= 2; ox++) {
+            for (int oy = -2; oy <= 2; oy++) {
+                for (int oz = -2; oz <= 2; oz++) {
+                    std::tuple<int, int, int> key = std::make_tuple(std::get<0>(c) + ox, std::get<1>(c) + oy, std::get<2>(c) + oz);
+                    std::pair<size_t, size_t> other = grid.getBoxMemberRange(key);
+                    for (size_t i = members.first; i < members.second; i++) {
+                        int col = grid.box[i].second;
+                        for (size_t j = other.first; j < other.second; j++) {
+                            int row = grid.box[j].second;
+                            if (row != col && lddtDist2(queryCoordinates[row], queryCoordinates[col]) < CUTOFF_SQUARED) {
+                                norm[col] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned int col = 0; col < len; col++) {
+        norm[col] = (norm[col] != 0) ? 1 / norm[col] : LDDTCalculator::INF;
+    }
+
+    const int DIR = 14;
+    int dx[DIR] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+    int dy[DIR] = {0, 1, 1, 1, 0, 0, 0, -1, -1, -1, 1, 1, 1, 0};
+    int dz[DIR] = {0, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1};
+    std::vector<float> reduceScore(std::max(1u, len), 0.0f);
+    std::vector<char> visited(grid.box_index.size(), 0);
+    for (unsigned int alignIdx = 0; alignIdx < len; alignIdx++) {
+        std::tuple<int, int, int> boxCoord = grid.getGridCoordinates(queryCoordinates[alignIdx]);
+        const size_t boxIdx = grid.getBoxIndex(boxCoord);
+        if (visited[boxIdx]) {
+            continue;
+        }
+        visited[boxIdx] = 1;
+        std::pair<size_t, size_t> boxMembers = grid.box_index[boxIdx].second;
+        for (size_t i = boxMembers.first; i < boxMembers.second; i++) {
+            int q1 = grid.box[i].second;
+            for (int dir = 0; dir < DIR; dir++) {
+                std::tuple<int, int, int> key = std::make_tuple(std::get<0>(boxCoord) + dx[dir],
+                                                                std::get<1>(boxCoord) + dy[dir],
+                                                                std::get<2>(boxCoord) + dz[dir]);
+                std::pair<size_t, size_t> primeMembers = grid.getBoxMemberRange(key);
+                size_t i2 = (dir == 0) ? i + 1 : primeMembers.first;
+                for (; i2 < primeMembers.second; i2++) {
+                    int q2 = grid.box[i2].second;
+                    if (q1 != q2 && lddtDist2(queryCoordinates[q1], queryCoordinates[q2]) < CUTOFF_SQUARED) {
+                        float distance = sqrt(lddtDist2(queryCoordinates[q1], queryCoordinates[q2]));
+                        float distSub = sqrt(lddtDist2(tRows[q1], tRows[q2]));
+                        float d_l = std::abs(distance - distSub);
+                        float score = 0.25 * ((d_l < 0.5) + (d_l < 1.0) + (d_l < 2.0) + (d_l < 4.0));
+                        reduceScore[q2] += score;
+                        reduceScore[q1] += score;
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned int idx = 0; idx < len; idx++) {
+        reduceScore[idx] *= norm[idx];
+    }
+    (void) CUTOFF;
+    return LDDTCalculator::LDDTScoreResult(reduceScore.data(), len);
+}
 // compute complex tm score
 // carrying final output lines
 struct Assignment {
@@ -1049,10 +1141,7 @@ public:
             }
             unsigned int intAlnLen = dbIntVecX.size();
             if (intAlnLen > 0) {
-                std::string alnbt(intAlnLen, 'M');
-                LDDTCalculator lddtcalculator(intAlnLen+1, intAlnLen+1);
-                lddtcalculator.initQuery(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0]);
-                LDDTCalculator::LDDTScoreResult lddtres = lddtcalculator.computeLDDTScore(intAlnLen, 0, 0, alnbt, &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
+                LDDTCalculator::LDDTScoreResult lddtres = computeUngappedLddtSparse(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0], &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
                 interfaceLddt = lddtres.avgLddtScore * lddtres.scoreLength / wholeIntLen;
                 if (std::isnan(interfaceLddt)) {
                     interfaceLddt = 0;
