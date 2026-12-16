@@ -13,6 +13,7 @@
 #include "LDDT.h"
 #include <map>
 #include <algorithm>
+#include <cstdint>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -844,42 +845,86 @@ public:
 
     void computeInterfaceRegion()
     {
-        float threshold = INTERFACE_THRESHOLD;
-        float d2 = threshold * threshold;
-        Coordinate16 coords, coords2;
-
-        for (size_t chainIdx = 0; chainIdx < qChainKeys_.size(); chainIdx++) {
+        const float threshold = INTERFACE_THRESHOLD;
+        const float d2 = threshold * threshold;
+        const size_t chainNum = qChainKeys_.size();
+        Coordinate16 coords;
+        std::vector<std::vector<float>> chainCoords(chainNum);
+        std::vector<size_t> chainLens(chainNum);
+        for (size_t chainIdx = 0; chainIdx < chainNum; chainIdx++) {
             unsigned int chainKey = qChainKeys_[chainIdx];
             qChainKeyTochainIdx_[chainKey] = chainIdx;
-
             unsigned int chainDbId = qDbr_->sequenceReader->getId(chainKey);
             char *cadata = qStructDbr_->getData(chainDbId, thread_idx);
             size_t caLength = qStructDbr_->getEntryLen(chainDbId);
             size_t chainLen = qDbr_->sequenceReader->getSeqLen(chainDbId);
             float *chainData = coords.read(cadata, chainLen, caLength);
-
-            for (size_t chainIdx2 = 0; chainIdx2 < qChainKeys_.size(); chainIdx2++) {
-                if (chainIdx == chainIdx2) continue;
-
-                unsigned int chainKey2 = qChainKeys_[chainIdx2];
-                unsigned int chainDbId2 = qDbr_->sequenceReader->getId(chainKey2);
-                char *cadata2 = qStructDbr_->getData(chainDbId2, thread_idx);
-                size_t caLength2 = qStructDbr_->getEntryLen(chainDbId2);
-                size_t chainLen2 = qDbr_->sequenceReader->getSeqLen(chainDbId2);
-                float *chainData2 = coords2.read(cadata2, chainLen2, caLength2);
-
-                for (size_t res1 = 0; res1 < chainLen; res1++) {
-                    for (size_t res2 = 0; res2 < chainLen2; res2++) {
-                        float dist = BasicFunction::dist(
-                            chainData[res1], chainData[chainLen + res1], chainData[2 * chainLen + res1],
-                            chainData2[res2], chainData2[chainLen2 + res2], chainData2[2 * chainLen2 + res2]
-                        );
-                        if (dist < d2) {
-                            qInterfaceVec_[chainIdx].push_back(res1);
-                            break;
+            chainCoords[chainIdx].assign(chainData, chainData + 3 * chainLen);
+            chainLens[chainIdx] = chainLen;
+        }
+        const float cell = threshold + 1.0f;
+        struct CellEntry { uint64_t key; unsigned int chain; unsigned int res; };
+        auto cellKey = [](long x, long y, long z) {
+            const long off = 1L << 20;
+            return ((uint64_t)(x + off) << 42) | ((uint64_t)(y + off) << 21) | (uint64_t)(z + off);
+        };
+        std::vector<CellEntry> entries;
+        for (size_t c = 0; c < chainNum; c++) {
+            const std::vector<float> &cc = chainCoords[c];
+            const size_t L = chainLens[c];
+            for (size_t r = 0; r < L; r++) {
+                long gx = (long) std::floor(cc[r] / cell), gy = (long) std::floor(cc[L + r] / cell), gz = (long) std::floor(cc[2 * L + r] / cell);
+                entries.push_back({cellKey(gx, gy, gz), (unsigned int) c, (unsigned int) r});
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const CellEntry &a, const CellEntry &b) {
+            if (a.key != b.key) return a.key < b.key;
+            if (a.chain != b.chain) return a.chain < b.chain;
+            return a.res < b.res;
+        });
+        auto findCell = [&](uint64_t key) {
+            CellEntry probe = {key, 0, 0};
+            auto lo = std::lower_bound(entries.begin(), entries.end(), probe, [](const CellEntry &a, const CellEntry &b) { return a.key < b.key; });
+            auto hi = lo;
+            while (hi != entries.end() && hi->key == key) ++hi;
+            return std::make_pair(lo, hi);
+        };
+        std::vector<std::pair<unsigned int, unsigned int>> touches;
+        std::vector<unsigned int> otherChains;
+        for (size_t chainIdx = 0; chainIdx < chainNum; chainIdx++) {
+            const std::vector<float> &c1 = chainCoords[chainIdx];
+            const size_t L1 = chainLens[chainIdx];
+            touches.clear();
+            for (size_t res1 = 0; res1 < L1; res1++) {
+                const float x = c1[res1], y = c1[L1 + res1], z = c1[2 * L1 + res1];
+                long gx = (long) std::floor(x / cell), gy = (long) std::floor(y / cell), gz = (long) std::floor(z / cell);
+                otherChains.clear();
+                for (long ox = -1; ox <= 1; ox++) {
+                    for (long oy = -1; oy <= 1; oy++) {
+                        for (long oz = -1; oz <= 1; oz++) {
+                            auto range = findCell(cellKey(gx + ox, gy + oy, gz + oz));
+                            for (auto it = range.first; it != range.second; ++it) {
+                                if (it->chain == chainIdx) continue;
+                                const std::vector<float> &c2 = chainCoords[it->chain];
+                                const size_t L2 = chainLens[it->chain];
+                                float dist = BasicFunction::dist(x, y, z, c2[it->res], c2[L2 + it->res], c2[2 * L2 + it->res]);
+                                if (dist < d2) {
+                                    otherChains.push_back(it->chain);
+                                }
+                            }
                         }
                     }
                 }
+                std::sort(otherChains.begin(), otherChains.end());
+                otherChains.erase(std::unique(otherChains.begin(), otherChains.end()), otherChains.end());
+                for (unsigned int other : otherChains) {
+                    touches.emplace_back(other, (unsigned int) res1);
+                }
+            }
+            std::sort(touches.begin(), touches.end());
+            qInterfaceVec_[chainIdx].reserve(touches.size());
+            for (const auto &t : touches) {
+                qInterfaceVec_[chainIdx].push_back(t.second);
             }
         }
     }
