@@ -42,6 +42,8 @@ struct ChainToChainAln {
     ChainToChainAln() {}
     ChainToChainAln(Chain &queryChain, Chain &targetChain, float *qCaData, float *dbCaData, Matcher::result_t &alnResult, TMaligner::TMscoreResult &tmResult) : qChain(queryChain), dbChain(targetChain), tmScore((float)tmResult.tmscore) {
         alnLength = alnResult.alnLength;
+        qLen = alnResult.qLen;
+        dbLen = alnResult.dbLen;
         matches = 0;
         unsigned int qPos = alnResult.qStartPos;
         unsigned int dbPos = alnResult.dbStartPos;
@@ -92,6 +94,8 @@ struct ChainToChainAln {
     Chain dbChain;
     unsigned int matches;
     unsigned int alnLength;
+    unsigned int qLen;
+    unsigned int dbLen;
     resultToWrite_t resultToWrite;
     double superposition[SIZE_OF_SUPERPOSITION_VECTOR];
     unsigned int label;

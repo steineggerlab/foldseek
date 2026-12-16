@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cfloat>
+#include <limits>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -44,32 +46,12 @@ struct SearchResult {
         dbResidueLen = residueLen;
     }
 
-    void standardize(int MonomerIncludeMode) {
+    void dropInvalid(int MonomerIncludeMode) {
         if (dbResidueLen == 0)
             alnVec.clear();
 
         if (MonomerIncludeMode == SKIP_MONOMERS && dbChainKeys.size() < MULTIPLE_CHAINED_COMPLEX)
             alnVec.clear();
-
-        if (alnVec.empty())
-            return;
-
-        double length = alnVec.size();
-        for (size_t i = 0; i < SIZE_OF_SUPERPOSITION_VECTOR; i++) {
-            double mean = 0.0;
-            double var = 0.0;
-            for (auto &aln : alnVec) {
-                mean += aln.superposition[i] / length;
-            }
-            for (auto &aln : alnVec) {
-                var += std::pow(aln.superposition[i] - mean, 2) / length;
-            }
-            double sd = std::sqrt(var);
-            double cv = (abs(mean) > TOO_SMALL_MEAN) ? sd / std::abs(mean) : sd;
-            for (auto &aln : alnVec) {
-                aln.superposition[i] = cv < TOO_SMALL_CV ? FILTERED_OUT : (aln.superposition[i] - mean) / sd;
-            }
-        }
     }
 
     void clear() {
@@ -170,14 +152,12 @@ static LDDTCalculator::LDDTScoreResult computeUngappedLddtSparse(unsigned int le
     (void) CUTOFF;
     return LDDTCalculator::LDDTScoreResult(reduceScore.data(), len);
 }
+
 // compute complex tm score
 // carrying final output lines
 struct Assignment {
     Assignment() {}
     Assignment(unsigned int qLength, unsigned int dbLength): qResidueLength(qLength), dbResidueLength(dbLength), matches(0) {}
-    bool filterPassed = false;
-    unsigned int filterTComplexId = 0;
-    float filterAdjustAlnLen = 0;
     unsigned int qResidueLength;
     unsigned int dbResidueLength;
     unsigned int matches;
@@ -274,12 +254,6 @@ struct Assignment {
     }
 };
 
-struct NeighborsWithDist {
-    NeighborsWithDist(unsigned int neighbor, float dist) : neighbor(neighbor), dist(dist) {}
-    unsigned int neighbor;
-    float dist;
-};
-
 bool compareChainToChainAlnByDbComplexId(const ChainToChainAln &first, const ChainToChainAln &second) {
     if (first.dbChain.complexId < second.dbChain.complexId) {
         return true;
@@ -333,14 +307,6 @@ bool compareAssignment(const Assignment &first, const Assignment &second) {
     return false;
 }
 
-bool compareNeighborWithDist(const NeighborsWithDist &first, const NeighborsWithDist &second) {
-    if (first.dist < second.dist)
-        return true;
-    if (first.dist > second.dist)
-        return false;
-    return false;
-}
-
 void getResult(std::string &result, std::string &currentResult, const Assignment &assignment) {
     // currentResult.append("\t" + assignment.assignmentResult + "\t" + std::to_string(assignment.assignmentId));
     // if (!assignment.filterResult.empty()) {
@@ -355,297 +321,149 @@ void getResult(std::string &result, std::string &currentResult, const Assignment
     result.append(currentResult);
 }
 
-class DBSCANCluster {
-public:
-    DBSCANCluster(SearchResult &searchResult, std::set<cluster_t> &finalClusters, float minCov) : searchResult(searchResult), finalClusters(finalClusters) {
-        cLabel = 0;
-        minimumClusterSize = std::ceil((float) searchResult.qChainKeys.size() * minCov);
-        maximumClusterSize = std::min(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size());
-        maximumClusterNum = searchResult.alnVec.size() / maximumClusterSize;
-        prevMaxClusterSize = 0;
-        maxDist = FLT_MIN;
-        minDist = FLT_MAX;
-        learningRate = LEARNING_RATE;
-    }
-
-    bool getAlnClusters() {
-        // if Query or Target is a Monomer Complex.
-        if (std::min(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size()) < MULTIPLE_CHAINED_COMPLEX)
-            return earlyStopForMonomers();
-
-        // rbh filter
-        filterAlnsByRBH();
-        fillDistMatrix();
-        // To skip DBSCAN clustering when alignments are few enough.
-        if (searchResult.alnVec.size() <= maximumClusterSize)
-            return checkClusteringNecessity();
-
-        return runDBSCAN();
-    }
-
-private:
-    SearchResult &searchResult;
-    float eps;
-    float maxDist;
-    float minDist;
-    float learningRate;
-    unsigned int cLabel;
-    unsigned int maximumClusterNum;
-    unsigned int prevMaxClusterSize;
-    unsigned int currMaxClusterSize;
-    unsigned int maximumClusterSize;
-    unsigned int minimumClusterSize;
-    std::vector<unsigned int> neighbors;
-    std::vector<unsigned int> neighborsOfCurrNeighbor;
-    std::unordered_set<unsigned int> foundNeighbors;
-    std::vector<NeighborsWithDist> neighborsWithDist;
-    std::unordered_set<unsigned int> qFoundChainKeys;
-    std::unordered_set<unsigned int> dbFoundChainKeys;
-    std::vector<float> distMatrix;
-    std::vector<cluster_t> currClusters;
-    std::set<cluster_t> &finalClusters;
-    std::map<unsigned int, float> qBestTmScore;
-    std::map<unsigned int, float> dbBestTmScore;
-
-    bool earlyStopForMonomers() {
-        if (minimumClusterSize >= MULTIPLE_CHAINED_COMPLEX)
-            return finishDBSCAN();
-
-        getSingleChainedCluster();
-        return finishDBSCAN();
-    }
-
-    void getSingleChainedCluster() {
-        finalClusters.clear();
-        for (unsigned int alnIdx = 0; alnIdx < searchResult.alnVec.size(); alnIdx++ ) {
-            neighbors = {alnIdx};
-            finalClusters.insert(neighbors);
+static void jacobi4x4(double a[4][4], double vec[4][4], double val[4]) {
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            vec[i][j] = (i == j) ? 1.0 : 0.0;
         }
     }
-
-    bool runDBSCAN() {
-        unsigned int neighborIdx;
-        unsigned int neighborAlnIdx;
-        while (eps < maxDist) {
-            initializeAlnLabels();
-            for (size_t centerAlnIdx = 0; centerAlnIdx < searchResult.alnVec.size(); centerAlnIdx++) {
-                ChainToChainAln &centerAln = searchResult.alnVec[centerAlnIdx];
-                if (centerAln.label != 0)
+    for (int sweep = 0; sweep < 50; sweep++) {
+        double off = 0.0;
+        for (int i = 0; i < 4; i++) {
+            for (int j = i + 1; j < 4; j++) {
+                off += a[i][j] * a[i][j];
+            }
+        }
+        if (off < 1e-24) {
+            break;
+        }
+        for (int p = 0; p < 4; p++) {
+            for (int q = p + 1; q < 4; q++) {
+                if (std::fabs(a[p][q]) < 1e-300) {
                     continue;
-
-                getNeighbors(centerAlnIdx, neighbors);
-                if (neighbors.size() < MIN_PTS)
-                    continue;
-
-                centerAln.label = ++cLabel;
-                foundNeighbors.clear();
-                foundNeighbors.insert(neighbors.begin(), neighbors.end());
-                neighborIdx = 0;
-                while (neighborIdx < neighbors.size()) {
-                    neighborAlnIdx = neighbors[neighborIdx++];
-                    if (centerAlnIdx == neighborAlnIdx)
-                        continue;
-
-                    ChainToChainAln &neighborAln = searchResult.alnVec[neighborAlnIdx];
-                    neighborAln.label = cLabel;
-                    getNeighbors(neighborAlnIdx, neighborsOfCurrNeighbor);
-                    if (neighborsOfCurrNeighbor.size() < MIN_PTS)
-                        continue;
-
-                    for (auto neighbor : neighborsOfCurrNeighbor) {
-                        if (foundNeighbors.insert(neighbor).second)
-                            neighbors.emplace_back(neighbor);
-                    }
                 }
-                if (neighbors.size() > maximumClusterSize || checkChainRedundancy())
-                    getNearestNeighbors(centerAlnIdx);
-
-                // too small cluster
-                if (neighbors.size() < currMaxClusterSize)
-                    continue;
-
-                // new Biggest cluster
-                if (neighbors.size() > currMaxClusterSize) {
-                    currMaxClusterSize = neighbors.size();
-                    currClusters.clear();
+                double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+                double c = 1.0 / std::sqrt(t * t + 1.0);
+                double s = t * c;
+                for (int k = 0; k < 4; k++) {
+                    double akp = a[k][p];
+                    double akq = a[k][q];
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
                 }
-                SORT_SERIAL(neighbors.begin(), neighbors.end());
-                currClusters.emplace_back(neighbors);
-            }
-
-            if (!finalClusters.empty() && currClusters.empty())
-                return finishDBSCAN();
-
-            if (currMaxClusterSize < prevMaxClusterSize)
-                return finishDBSCAN();
-
-            if (currMaxClusterSize > prevMaxClusterSize) {
-                finalClusters.clear();
-                prevMaxClusterSize = currMaxClusterSize;
-            }
-
-            if (currMaxClusterSize >= minimumClusterSize)
-                finalClusters.insert(currClusters.begin(), currClusters.end());
-
-            if (currMaxClusterSize == maximumClusterSize && finalClusters.size() == maximumClusterNum)
-                return finishDBSCAN();
-
-            eps += learningRate;
-        }
-
-        if (minimumClusterSize < MULTIPLE_CHAINED_COMPLEX && prevMaxClusterSize < MULTIPLE_CHAINED_COMPLEX)
-            getSingleChainedCluster();
-
-        return finishDBSCAN();
-    }
-
-    size_t getDistMatrixIndex(size_t i, size_t j) const {
-            if (i > j) std::swap(i, j); // Ensure i <= j for symmetry
-            size_t n = searchResult.alnVec.size();
-            return (2 * n *i - i - i * i) / 2 + j - i - 1;
-    }
-
-    void fillDistMatrix() {
-        size_t size = searchResult.alnVec.size();
-        float dist;
-        distMatrix.resize(size * (size - 1) / 2, 0.0f);
-        for (size_t i = 0; i < searchResult.alnVec.size(); i++) {
-            const ChainToChainAln &prevAln = searchResult.alnVec[i];
-            for (size_t j = i + 1; j < searchResult.alnVec.size(); j++) {
-                const ChainToChainAln &currAln = searchResult.alnVec[j];
-                dist = prevAln.getDistance(currAln);
-                maxDist = std::max(maxDist, dist);
-                minDist = std::min(minDist, dist);
-                distMatrix[getDistMatrixIndex(i, j)] = dist;
+                for (int k = 0; k < 4; k++) {
+                    double apk = a[p][k];
+                    double aqk = a[q][k];
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for (int k = 0; k < 4; k++) {
+                    double vkp = vec[k][p];
+                    double vkq = vec[k][q];
+                    vec[k][p] = c * vkp - s * vkq;
+                    vec[k][q] = s * vkp + c * vkq;
+                }
             }
         }
-        eps = minDist;
+    }
+    for (int i = 0; i < 4; i++) {
+        val[i] = a[i][i];
+    }
+}
+
+struct RigidTransform {
+    float R[9];
+    float T[3];
+
+    inline void apply(float x, float y, float z, float &ox, float &oy, float &oz) const {
+        ox = R[0] * x + R[1] * y + R[2] * z + T[0];
+        oy = R[3] * x + R[4] * y + R[5] * z + T[1];
+        oz = R[6] * x + R[7] * y + R[8] * z + T[2];
+    }
+};
+
+struct SuperpositionFit {
+    double sa[3], sb[3], S[3][3];
+    double wsum;
+    size_t cnt;
+
+    SuperpositionFit() {
+        clear();
     }
 
-    void getNeighbors(size_t centerIdx, std::vector<unsigned int> &neighborVec) const {
-        neighborVec.clear();
-        neighborVec.emplace_back(centerIdx);
-        for (size_t neighborIdx = 0; neighborIdx < searchResult.alnVec.size(); neighborIdx++) {
-
-            if (neighborIdx == centerIdx)
-                continue;
-
-            if (distMatrix[getDistMatrixIndex(centerIdx, neighborIdx)] >= eps)
-                continue;
-
-            neighborVec.emplace_back(neighborIdx);
-        }
-    }
-
-    void initializeAlnLabels() {
-        for (auto &aln : searchResult.alnVec) {
-            aln.label = INITIALIZED_LABEL;
-        }
-        cLabel = INITIALIZED_LABEL;
-        currMaxClusterSize = 0;
-        currClusters.clear();
-    }
-
-    bool checkChainRedundancy() {
-        qFoundChainKeys.clear();
-        dbFoundChainKeys.clear();
-
-        for (auto neighborIdx : neighbors) {
-            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborIdx].qChain.chainKey).second)
-                return true;
-
-            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborIdx].dbChain.chainKey).second)
-                return true;
-        }
-        return false;
-    }
-
-    bool checkClusteringNecessity() {
-        // Too few alns => do nothing and finish it
-        if (searchResult.alnVec.size() < minimumClusterSize)
-            return finishDBSCAN();
-        // All alns as a cluster
-        for (size_t alnIdx=0; alnIdx<searchResult.alnVec.size(); alnIdx++) {
-            neighbors.emplace_back(alnIdx);
-        }
-        // Redundant chains => DBSCAN clustering
-        if (checkChainRedundancy()) {
-            neighbors.clear();
-            return runDBSCAN();
-        }
-        // Already good => finish it without clustering
-        finalClusters.insert(neighbors);
-        return finishDBSCAN();
-    }
-
-    bool finishDBSCAN() {
-        initializeAlnLabels();
-        neighbors.clear();
-        neighborsOfCurrNeighbor.clear();
-        neighborsWithDist.clear();
-        qBestTmScore.clear();
-        dbBestTmScore.clear();
-        qFoundChainKeys.clear();
-        dbFoundChainKeys.clear();
-        distMatrix.clear();
-        return !finalClusters.empty();
-    }
-
-    void filterAlnsByRBH() {
-        qBestTmScore.clear();
-        dbBestTmScore.clear();
-        qFoundChainKeys.clear();
-        dbFoundChainKeys.clear();
-        for (auto qChainKey: searchResult.qChainKeys) {
-            qBestTmScore.insert({qChainKey, FLT_MIN});
-        }
-        for (auto dbChainKey: searchResult.dbChainKeys) {
-            dbBestTmScore.insert({dbChainKey, FLT_MIN});
-        }
-        for (auto &aln: searchResult.alnVec) {
-            unsigned int qKey = aln.qChain.chainKey;
-            unsigned int dbKey = aln.dbChain.chainKey;
-            float tmScore = aln.tmScore;
-            qBestTmScore[qKey] = std::max(tmScore, qBestTmScore[qKey]);
-            dbBestTmScore[dbKey] = std::max(tmScore, dbBestTmScore[dbKey]);
-        }
-        size_t alnIdx = 0;
-        while (alnIdx < searchResult.alnVec.size()) {
-            unsigned int qKey = searchResult.alnVec[alnIdx].qChain.chainKey;
-            unsigned int dbKey = searchResult.alnVec[alnIdx].dbChain.chainKey;
-            float tmScore = searchResult.alnVec[alnIdx].tmScore;
-            if (tmScore < std::max(qBestTmScore[qKey], dbBestTmScore[dbKey]) * TM_SCORE_MARGIN) {
-                searchResult.alnVec.erase(searchResult.alnVec.begin() + alnIdx);
-                continue;
+    void clear() {
+        cnt = 0;
+        wsum = 0.0;
+        for (int i = 0; i < 3; i++) {
+            sa[i] = sb[i] = 0.0;
+            for (int j = 0; j < 3; j++) {
+                S[i][j] = 0.0;
             }
-            qFoundChainKeys.insert(qKey);
-            dbFoundChainKeys.insert(dbKey);
-            alnIdx++;
         }
-
-        if (std::min(qFoundChainKeys.size(), dbFoundChainKeys.size()) < minimumClusterSize)
-            searchResult.alnVec.clear();
     }
 
-    void getNearestNeighbors(unsigned int centerIdx) {
-        qFoundChainKeys.clear();
-        dbFoundChainKeys.clear();
-        neighborsWithDist.clear();
-        neighborsWithDist.emplace_back(centerIdx, 0.0);
-        for (auto neighborIdx: neighbors) {
-            if (neighborIdx == centerIdx)
-                continue;
-            neighborsWithDist.emplace_back(neighborIdx, distMatrix[getDistMatrixIndex(centerIdx, neighborIdx)]);
+    inline void add(float ax, float ay, float az, float bx, float by, float bz, double w = 1.0) {
+        const double a[3] = {ax, ay, az};
+        const double b[3] = {bx, by, bz};
+        for (int x = 0; x < 3; x++) {
+            sa[x] += w * a[x];
+            sb[x] += w * b[x];
+            for (int y = 0; y < 3; y++) {
+                S[x][y] += w * a[x] * b[y];
+            }
         }
-        SORT_SERIAL(neighborsWithDist.begin(), neighborsWithDist.end(), compareNeighborWithDist);
-        neighbors.clear();
-        for (auto neighborWithDist : neighborsWithDist) {
-            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].qChain.chainKey).second)
-                break;
-            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].dbChain.chainKey).second)
-                break;
-            neighbors.emplace_back(neighborWithDist.neighbor);
+        wsum += w;
+        cnt++;
+    }
+
+    bool solve(RigidTransform &tr) const {
+        if (cnt < 3 || !(wsum > 0.0)) {
+            return false;
         }
+        double ca[3], cb[3];
+        for (int d = 0; d < 3; d++) {
+            ca[d] = sa[d] / wsum;
+            cb[d] = sb[d] / wsum;
+        }
+        double C[3][3];
+        for (int x = 0; x < 3; x++) {
+            for (int y = 0; y < 3; y++) {
+                C[x][y] = S[x][y] - wsum * ca[x] * cb[y];
+            }
+        }
+        double N[4][4] = {
+            {C[0][0] + C[1][1] + C[2][2], C[1][2] - C[2][1], C[2][0] - C[0][2], C[0][1] - C[1][0]},
+            {C[1][2] - C[2][1], C[0][0] - C[1][1] - C[2][2], C[0][1] + C[1][0], C[2][0] + C[0][2]},
+            {C[2][0] - C[0][2], C[0][1] + C[1][0], -C[0][0] + C[1][1] - C[2][2], C[1][2] + C[2][1]},
+            {C[0][1] - C[1][0], C[2][0] + C[0][2], C[1][2] + C[2][1], -C[0][0] - C[1][1] + C[2][2]}
+        };
+        double vec[4][4], val[4];
+        jacobi4x4(N, vec, val);
+        int best = 0;
+        for (int i = 1; i < 4; i++) {
+            if (val[i] > val[best]) {
+                best = i;
+            }
+        }
+        double q0 = vec[0][best], q1 = vec[1][best], q2 = vec[2][best], q3 = vec[3][best];
+        double qn = std::sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+        if (!(qn > 0.0)) {
+            return false;
+        }
+        q0 /= qn; q1 /= qn; q2 /= qn; q3 /= qn;
+        const double Rd[9] = {
+            q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2 * (q1 * q2 - q0 * q3), 2 * (q1 * q3 + q0 * q2),
+            2 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2 * (q2 * q3 - q0 * q1),
+            2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3
+        };
+        for (int i = 0; i < 9; i++) {
+            tr.R[i] = (float) Rd[i];
+        }
+        for (int i = 0; i < 3; i++) {
+            tr.T[i] = (float) (cb[i] - (Rd[i * 3] * ca[0] + Rd[i * 3 + 1] * ca[1] + Rd[i * 3 + 2] * ca[2]));
+        }
+        return true;
     }
 };
 
@@ -667,10 +485,618 @@ static void releaseSpareThreads(int n) {
         spareThreads += n;
     }
 }
+
+struct AssignmentCandidate {
+    cluster_t mapping;
+    RigidTransform tr;
+    bool hasTransform = false;
+};
+
+class ChainAssigner {
+public:
+    ChainAssigner(SearchResult &searchResult, std::set<cluster_t> &finalClusters, float minCov, int threads,
+                  int minAlignedChains, std::vector<AssignmentCandidate> *candidates = NULL)
+        : searchResult(searchResult), finalClusters(finalClusters), threads(std::max(1, threads)),
+          minAlignedChains(std::max(0, minAlignedChains)), candidates(candidates) {
+        minimumClusterSize = std::ceil((float) searchResult.qChainKeys.size() * minCov);
+        maximumClusterSize = std::min(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size());
+        const double normLen = std::min(searchResult.qResidueLen, searchResult.dbResidueLen);
+        const double d0 = ((normLen <= 19) ? 0.168 : (1.24 * pow(normLen - 15.0, 1.0 / 3) - 1.8)) + 0.8;
+        const double scoreD8 = 1.5 * pow(normLen, 0.3) + 3.5;
+        invD02 = 1.0 / (d0 * d0);
+        scoreD8Sq = scoreD8 * scoreD8;
+        const double d0Search = std::min(8.0, std::max(4.5, d0));
+        searchCutSq = (d0Search + 1.0) * (d0Search + 1.0);
+    }
+
+    void setChainTmSeeding(float thr, int covMode) {
+        chainTmThr = thr;
+        chainTmCovMode = covMode;
+    }
+
+    bool getAlnClusters() {
+        indexChains();
+        // if Query or Target is a Monomer Complex.
+        if (std::min(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size()) < MULTIPLE_CHAINED_COMPLEX) {
+            if (minimumClusterSize < MULTIPLE_CHAINED_COMPLEX && !searchResult.alnVec.empty()) {
+                assign(true);
+            }
+            return !finalClusters.empty();
+        }
+        if (!enoughChainsAligned()) {
+            searchResult.alnVec.clear();
+            return false;
+        }
+        if (searchResult.alnVec.size() <= maximumClusterSize) {
+            if (searchResult.alnVec.size() < minimumClusterSize) {
+                return false;
+            }
+            if (!hasChainRedundancy()) {
+                cluster_t all(searchResult.alnVec.size());
+                for (size_t i = 0; i < all.size(); i++) {
+                    all[i] = (unsigned int) i;
+                }
+                finalClusters.insert(all);
+                if (candidates != NULL) {
+                    AssignmentCandidate c;
+                    c.mapping = all;
+                    candidates->push_back(c);
+                }
+                return true;
+            }
+        }
+        assign();
+        return !finalClusters.empty();
+    }
+
+private:
+
+    SearchResult &searchResult;
+    std::set<cluster_t> &finalClusters;
+    const int threads;
+    const unsigned int minAlignedChains;
+    std::vector<AssignmentCandidate> *candidates;
+    float chainTmThr = 0.0f;
+    int chainTmCovMode = 0;
+    unsigned int minimumClusterSize;
+    unsigned int maximumClusterSize;
+    double invD02;
+    double scoreD8Sq;
+    double searchCutSq;
+    size_t numQ = 0, numT = 0;
+
+    std::vector<float> qCen, tCen;
+    std::vector<float> radius;
+    std::vector<unsigned int> qIdx, tIdx;
+    std::vector<unsigned int> qLen, tLen;
+
+    struct Entry {
+        double value;
+        unsigned int idx;
+        bool exact;
+        bool operator<(const Entry &o) const {
+            if (value != o.value) {
+                return value < o.value;
+            }
+            if (idx != o.idx) {
+                return idx > o.idx;
+            }
+            return exact < o.exact;
+        }
+    };
+    struct Scratch {
+        std::vector<Entry> heap;
+        std::vector<unsigned char> qUsed, tUsed;
+        cluster_t picked;
+    };
+
+    bool hasChainRedundancy() const {
+        return numQ < searchResult.alnVec.size() || numT < searchResult.alnVec.size();
+    }
+
+    bool enoughChainsAligned() const {
+        return std::min(numQ, numT) >= minimumClusterSize;
+    }
+
+    static size_t denseIndex(const std::vector<unsigned int> &keys, std::vector<unsigned int> &idx) {
+        std::vector<unsigned int> sorted(keys);
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        std::vector<unsigned int> remap(sorted.size(), UINT_MAX);
+        unsigned int next = 0;
+        idx.resize(keys.size());
+        for (size_t i = 0; i < keys.size(); i++) {
+            const size_t r = std::lower_bound(sorted.begin(), sorted.end(), keys[i]) - sorted.begin();
+            if (remap[r] == UINT_MAX) {
+                remap[r] = next++;
+            }
+            idx[i] = remap[r];
+        }
+        return sorted.size();
+    }
+
+    void indexChains() {
+        const size_t n = searchResult.alnVec.size();
+        std::vector<unsigned int> qKeys(n), tKeys(n);
+        for (size_t i = 0; i < n; i++) {
+            qKeys[i] = searchResult.alnVec[i].qChain.chainKey;
+            tKeys[i] = searchResult.alnVec[i].dbChain.chainKey;
+        }
+        numQ = denseIndex(qKeys, qIdx);
+        numT = denseIndex(tKeys, tIdx);
+    }
+
+    void prepare() {
+        const size_t n = searchResult.alnVec.size();
+        qCen.assign(3 * n, 0.0f);
+        tCen.assign(3 * n, 0.0f);
+        radius.assign(n, 0.0f);
+        qLen.resize(n);
+        tLen.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            const ChainToChainAln &aln = searchResult.alnVec[i];
+            const size_t m = aln.qChain.caVecX.size();
+            qLen[i] = aln.qLen;
+            tLen[i] = aln.dbLen;
+            double s[6] = {0, 0, 0, 0, 0, 0};
+            for (size_t r = 0; r < m; r++) {
+                s[0] += aln.qChain.caVecX[r]; s[1] += aln.qChain.caVecY[r]; s[2] += aln.qChain.caVecZ[r];
+                s[3] += aln.dbChain.caVecX[r]; s[4] += aln.dbChain.caVecY[r]; s[5] += aln.dbChain.caVecZ[r];
+            }
+            const double inv = (m > 0) ? 1.0 / m : 0.0;
+            for (int d = 0; d < 3; d++) {
+                qCen[3 * i + d] = (float) (s[d] * inv);
+                tCen[3 * i + d] = (float) (s[3 + d] * inv);
+            }
+            float rq = 0.0f, rt = 0.0f;
+            for (size_t r = 0; r < m; r++) {
+                const float qx = aln.qChain.caVecX[r] - qCen[3 * i], qy = aln.qChain.caVecY[r] - qCen[3 * i + 1], qz = aln.qChain.caVecZ[r] - qCen[3 * i + 2];
+                const float tx = aln.dbChain.caVecX[r] - tCen[3 * i], ty = aln.dbChain.caVecY[r] - tCen[3 * i + 1], tz = aln.dbChain.caVecZ[r] - tCen[3 * i + 2];
+                rq = std::max(rq, qx * qx + qy * qy + qz * qz);
+                rt = std::max(rt, tx * tx + ty * ty + tz * tz);
+            }
+            radius[i] = std::sqrt(rq) + std::sqrt(rt) + 1e-3f;
+        }
+    }
+
+    double term(double d2) const {
+        return (d2 < scoreD8Sq) ? 1.0 / (1.0 + d2 * invD02) : 0.0;
+    }
+
+    double contribution(size_t i, const RigidTransform &tr) const {
+        const ChainToChainAln &aln = searchResult.alnVec[i];
+        double sum = 0.0;
+        for (size_t r = 0; r < aln.qChain.caVecX.size(); r++) {
+            float x, y, z;
+            tr.apply(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r], x, y, z);
+            x -= aln.qChain.caVecX[r];
+            y -= aln.qChain.caVecY[r];
+            z -= aln.qChain.caVecZ[r];
+            sum += term(x * x + y * y + z * z);
+        }
+        return sum;
+    }
+
+    double contributionBound(size_t i, const RigidTransform &tr) const {
+        float x, y, z;
+        tr.apply(tCen[3 * i], tCen[3 * i + 1], tCen[3 * i + 2], x, y, z);
+        x -= qCen[3 * i];
+        y -= qCen[3 * i + 1];
+        z -= qCen[3 * i + 2];
+        const float d = std::max(0.0f, std::sqrt(x * x + y * y + z * z) - radius[i]);
+        return searchResult.alnVec[i].qChain.caVecX.size() * term((double) d * d);
+    }
+
+    double mapChains(const RigidTransform &tr, Scratch &sc, cluster_t &picked) const {
+        const size_t n = searchResult.alnVec.size();
+        std::vector<Entry> &heap = sc.heap;
+        sc.qUsed.assign(numQ, 0);
+        sc.tUsed.assign(numT, 0);
+        heap.clear();
+        for (size_t i = 0; i < n; i++) {
+            heap.push_back({contributionBound(i, tr), (unsigned int) i, false});
+        }
+        std::make_heap(heap.begin(), heap.end());
+        picked.clear();
+        double total = 0.0;
+        size_t freeQ = numQ, freeT = numT;
+        while (!heap.empty() && freeQ > 0 && freeT > 0) {
+            std::pop_heap(heap.begin(), heap.end());
+            const Entry e = heap.back();
+            heap.pop_back();
+            if (e.value <= 0.0) {
+                break;
+            }
+            if (sc.qUsed[qIdx[e.idx]] || sc.tUsed[tIdx[e.idx]]) {
+                continue;
+            }
+            if (!e.exact) {
+                heap.push_back({contribution(e.idx, tr), e.idx, true});
+                std::push_heap(heap.begin(), heap.end());
+                continue;
+            }
+            sc.qUsed[qIdx[e.idx]] = 1;
+            sc.tUsed[tIdx[e.idx]] = 1;
+            freeQ--;
+            freeT--;
+            picked.push_back(e.idx);
+            total += e.value;
+        }
+        std::sort(picked.begin(), picked.end());
+        return total;
+    }
+
+    bool refit(const cluster_t &picked, const RigidTransform &tr, RigidTransform &out) const {
+        SuperpositionFit fit;
+        for (unsigned int i : picked) {
+            const ChainToChainAln &aln = searchResult.alnVec[i];
+            for (size_t r = 0; r < aln.qChain.caVecX.size(); r++) {
+                float x, y, z;
+                tr.apply(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r], x, y, z);
+                const float dx = x - aln.qChain.caVecX[r];
+                const float dy = y - aln.qChain.caVecY[r];
+                const float dz = z - aln.qChain.caVecZ[r];
+                const float w = (float) term(dx * dx + dy * dy + dz * dz);
+                fit.add(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r],
+                        aln.qChain.caVecX[r], aln.qChain.caVecY[r], aln.qChain.caVecZ[r], w * w);
+            }
+        }
+        return fit.solve(out);
+    }
+
+    void seedTransform(size_t i, RigidTransform &tr) const {
+        const double *u = searchResult.alnVec[i].superposition;
+        for (int k = 0; k < 9; k++) {
+            tr.R[k] = (float) u[k];
+        }
+        for (int k = 0; k < 3; k++) {
+            tr.T[k] = (float) u[9 + k];
+        }
+    }
+
+    struct SeedResult {
+        double score = -1.0;
+        cluster_t mapping;
+        RigidTransform tr;
+        bool tooSmall = false;
+    };
+
+    RigidTransform refineLikeTmAlign(const cluster_t &mapping, const RigidTransform &start) const {
+        RigidTransform tr = start, best = start, next;
+        double bestScore = -1.0;
+        std::vector<unsigned char> inCut, prevCut;
+        for (int it = 0; it < 20; it++) {
+            SuperpositionFit fit;
+            double score = 0.0;
+            inCut.clear();
+            for (unsigned int i : mapping) {
+                const ChainToChainAln &aln = searchResult.alnVec[i];
+                for (size_t r = 0; r < aln.qChain.caVecX.size(); r++) {
+                    float x, y, z;
+                    tr.apply(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r], x, y, z);
+                    x -= aln.qChain.caVecX[r];
+                    y -= aln.qChain.caVecY[r];
+                    z -= aln.qChain.caVecZ[r];
+                    const double d2 = x * x + y * y + z * z;
+                    score += term(d2);
+                    const bool close = d2 < searchCutSq;
+                    inCut.push_back(close);
+                    if (close) {
+                        fit.add(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r],
+                                aln.qChain.caVecX[r], aln.qChain.caVecY[r], aln.qChain.caVecZ[r]);
+                    }
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = tr;
+            }
+            if (inCut == prevCut || !fit.solve(next)) {
+                break;
+            }
+            prevCut.swap(inCut);
+            tr = next;
+        }
+        return best;
+    }
+
+    void runSeed(unsigned int s, Scratch &sc, SeedResult &res) const {
+        RigidTransform tr, next;
+        seedTransform(s, tr);
+        res.score = -1.0;
+        res.mapping.clear();
+        while (true) {
+            const double score = mapChains(tr, sc, sc.picked);
+            if (score <= res.score) {
+                break;
+            }
+            res.score = score;
+            res.mapping = sc.picked;
+            res.tr = tr;
+            if (!refit(sc.picked, tr, next)) {
+                break;
+            }
+            tr = next;
+        }
+    }
+
+    void runSeeds(const std::vector<unsigned int> &seeds, std::vector<SeedResult> &results) const {
+        const unsigned int minSize = std::max({1u, minimumClusterSize, minAlignedChains});
+        const int extra = claimSpareThreads(std::min(threads, (int) seeds.size()) - 1);
+        results.assign(seeds.size(), SeedResult());
+#pragma omp parallel num_threads(1 + extra)
+        {
+            Scratch sc;
+#pragma omp for schedule(dynamic, 1)
+            for (size_t k = 0; k < seeds.size(); k++) {
+                SeedResult &r = results[k];
+                runSeed(seeds[k], sc, r);
+                r.tooSmall = (r.mapping.size() < minSize);
+            }
+        }
+        releaseSpareThreads(extra);
+    }
+
+    bool disjoint(const cluster_t &a, const cluster_t &b, std::vector<unsigned char> &qMark, std::vector<unsigned char> &tMark) const {
+        for (unsigned int i : a) {
+            qMark[qIdx[i]] = 1;
+            tMark[tIdx[i]] = 1;
+        }
+        bool qShared = false, tShared = false;
+        for (unsigned int i : b) {
+            qShared |= (qMark[qIdx[i]] != 0);
+            tShared |= (tMark[tIdx[i]] != 0);
+        }
+        for (unsigned int i : a) {
+            qMark[qIdx[i]] = 0;
+            tMark[tIdx[i]] = 0;
+        }
+        return !qShared || !tShared;
+    }
+
+    void chainTms(size_t i, const RigidTransform &tr, float &qTm, float &tTm) const {
+        const ChainToChainAln &aln = searchResult.alnVec[i];
+        const double qD0 = tmD0(qLen[i]), tD0 = tmD0(tLen[i]);
+        const double qInv = 1.0 / (qD0 * qD0), tInv = 1.0 / (tD0 * tD0);
+        double qs = 0.0, ts = 0.0;
+        for (size_t r = 0; r < aln.qChain.caVecX.size(); r++) {
+            float x, y, z;
+            tr.apply(aln.dbChain.caVecX[r], aln.dbChain.caVecY[r], aln.dbChain.caVecZ[r], x, y, z);
+            x -= aln.qChain.caVecX[r];
+            y -= aln.qChain.caVecY[r];
+            z -= aln.qChain.caVecZ[r];
+            const double d2 = x * x + y * y + z * z;
+            qs += 1.0 / (1.0 + d2 * qInv);
+            ts += 1.0 / (1.0 + d2 * tInv);
+        }
+        qTm = (qLen[i] > 0) ? (float) (qs / qLen[i]) : 0.0f;
+        tTm = (tLen[i] > 0) ? (float) (ts / tLen[i]) : 0.0f;
+    }
+
+    template <typename Cover>
+    void seedUntried(std::vector<SeedResult> &results, std::vector<unsigned char> &covered, Cover &cover) const {
+        const size_t n = searchResult.alnVec.size();
+        std::vector<unsigned int> rest;
+        for (size_t i = 0; i < n; i++) {
+            if (!covered[i]) {
+                rest.push_back((unsigned int) i);
+            }
+        }
+        std::stable_sort(rest.begin(), rest.end(), [&](unsigned int a, unsigned int b) {
+            return searchResult.alnVec[a].tmScore > searchResult.alnVec[b].tmScore;
+        });
+        const size_t batchSize = (size_t) threads;
+        std::vector<unsigned int> seeds;
+        std::vector<SeedResult> batchResults;
+        size_t pos = 0;
+        while (true) {
+            seeds.clear();
+            for (; pos < rest.size() && seeds.size() < batchSize; pos++) {
+                if (!covered[rest[pos]]) {
+                    seeds.push_back(rest[pos]);
+                }
+            }
+            if (seeds.empty()) {
+                break;
+            }
+            runSeeds(seeds, batchResults);
+            for (size_t k = 0; k < seeds.size(); k++) {
+                if (covered[seeds[k]]) {
+                    continue;
+                }
+                covered[seeds[k]] = 1;
+                cover(batchResults[k]);
+                results.push_back(std::move(batchResults[k]));
+            }
+        }
+    }
+
+    template <typename Cover>
+    void seedBadChains(std::vector<SeedResult> &results, std::vector<unsigned char> &covered, Cover &cover) const {
+        const size_t n = searchResult.alnVec.size();
+        size_t best = results.size();
+        for (size_t k = 0; k < results.size(); k++) {
+            if (!results[k].tooSmall && (best == results.size() || results[k].score > results[best].score)) {
+                best = k;
+            }
+        }
+        std::vector<unsigned char> qBad(numQ), tBad(numT);
+        std::vector<unsigned int> seeds;
+        std::vector<int> bestOfQ(numQ), bestOfT(numT);
+        while (best < results.size()) {
+            std::fill(qBad.begin(), qBad.end(), 0);
+            std::fill(tBad.begin(), tBad.end(), 0);
+            const SeedResult &r = results[best];
+            for (unsigned int i : r.mapping) {
+                float qTm, tTm;
+                chainTms(i, r.tr, qTm, tTm);
+                const bool good = (chainTmCovMode == Parameters::COV_MODE_TARGET) ? (tTm >= chainTmThr)
+                                : (chainTmCovMode == Parameters::COV_MODE_QUERY) ? (qTm >= chainTmThr)
+                                : (qTm >= chainTmThr && tTm >= chainTmThr);
+                if (!good) {
+                    qBad[qIdx[i]] = 1;
+                    tBad[tIdx[i]] = 1;
+                }
+            }
+            std::fill(bestOfQ.begin(), bestOfQ.end(), -1);
+            std::fill(bestOfT.begin(), bestOfT.end(), -1);
+            for (size_t i = 0; i < n; i++) {
+                if (covered[i]) {
+                    continue;
+                }
+                const float tm = searchResult.alnVec[i].tmScore;
+                if (qBad[qIdx[i]]) {
+                    int &bq = bestOfQ[qIdx[i]];
+                    if (bq < 0 || tm > searchResult.alnVec[bq].tmScore) {
+                        bq = (int) i;
+                    }
+                }
+                if (tBad[tIdx[i]]) {
+                    int &bt = bestOfT[tIdx[i]];
+                    if (bt < 0 || tm > searchResult.alnVec[bt].tmScore) {
+                        bt = (int) i;
+                    }
+                }
+            }
+            seeds.clear();
+            for (int b : bestOfQ) {
+                if (b >= 0) {
+                    seeds.push_back((unsigned int) b);
+                }
+            }
+            for (int b : bestOfT) {
+                if (b >= 0) {
+                    seeds.push_back((unsigned int) b);
+                }
+            }
+            if (seeds.empty()) {
+                break;
+            }
+            std::sort(seeds.begin(), seeds.end());
+            seeds.erase(std::unique(seeds.begin(), seeds.end()), seeds.end());
+            std::vector<SeedResult> round;
+            runSeeds(seeds, round);
+            for (unsigned int sd : seeds) {
+                covered[sd] = 1;
+            }
+            const size_t prevBest = best;
+            for (SeedResult &rr : round) {
+                cover(rr);
+                results.push_back(std::move(rr));
+                const size_t k = results.size() - 1;
+                if (!results[k].tooSmall && results[k].score > results[best].score) {
+                    best = k;
+                }
+            }
+            if (best == prevBest) {
+                break;
+            }
+        }
+    }
+
+    void assign(bool single = false) {
+        prepare();
+        const size_t n = searchResult.alnVec.size();
+        std::vector<int> bestOfQ(numQ, -1), bestOfT(numT, -1);
+        for (size_t i = 0; i < n; i++) {
+            const float tm = searchResult.alnVec[i].tmScore;
+            int &bq = bestOfQ[qIdx[i]];
+            if (bq < 0 || tm > searchResult.alnVec[bq].tmScore) {
+                bq = (int) i;
+            }
+            int &bt = bestOfT[tIdx[i]];
+            if (bt < 0 || tm > searchResult.alnVec[bt].tmScore) {
+                bt = (int) i;
+            }
+        }
+        std::vector<unsigned int> seeds;
+        for (int b : bestOfQ) {
+            if (b >= 0) {
+                seeds.push_back((unsigned int) b);
+            }
+        }
+        for (int b : bestOfT) {
+            if (b >= 0) {
+                seeds.push_back((unsigned int) b);
+            }
+        }
+        std::sort(seeds.begin(), seeds.end());
+        seeds.erase(std::unique(seeds.begin(), seeds.end()), seeds.end());
+        std::vector<SeedResult> results;
+        runSeeds(seeds, results);
+        std::vector<unsigned char> covered(n, 0);
+        auto cover = [&](SeedResult &r) {
+            for (unsigned int i : r.mapping) {
+                covered[i] = 1;
+            }
+        };
+        for (unsigned int sd : seeds) {
+            covered[sd] = 1;
+        }
+        for (SeedResult &r : results) {
+            cover(r);
+        }
+        if (chainTmThr > 0.0f) {
+            seedBadChains(results, covered, cover);
+        } else {
+            seedUntried(results, covered, cover);
+        }
+        for (SeedResult &r : results) {
+            if (r.tooSmall) {
+                r.mapping.clear();
+            }
+        }
+        std::vector<size_t> order;
+        for (size_t k = 0; k < results.size(); k++) {
+            if (!results[k].mapping.empty()) {
+                order.push_back(k);
+            }
+        }
+        if (order.empty()) {
+            return;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return results[a].score > results[b].score; });
+        std::vector<size_t> kept;
+        std::vector<unsigned char> qMark(numQ, 0), tMark(numT, 0);
+        for (size_t k : order) {
+            bool ok = true;
+            for (size_t j : kept) {
+                if (!disjoint(results[j].mapping, results[k].mapping, qMark, tMark)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                kept.push_back(k);
+                finalClusters.insert(results[k].mapping);
+            }
+            if (single) {
+                break;
+            }
+        }
+        if (candidates != NULL) {
+            std::set<cluster_t> seen;
+            for (size_t k : order) {
+                if (!seen.insert(results[k].mapping).second) {
+                    continue;
+                }
+                AssignmentCandidate c;
+                c.mapping = results[k].mapping;
+                c.tr = refineLikeTmAlign(results[k].mapping, results[k].tr);
+                c.hasTransform = true;
+                candidates->push_back(c);
+                if (single) {
+                    break;
+                }
+            }
+        }
+    }
+};
+
 class ComplexScorer {
 public:
-    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> &alnDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode, int nestedThreads)
-        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), alnDbr(alnDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode), nestedThreads(std::max(1, nestedThreads))  {
+    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> &alnDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode, int nestedThreads, int minAlignedChains)
+        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), alnDbr(alnDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode), nestedThreads(std::max(1, nestedThreads)), minAlignedChains(minAlignedChains)  {
         maxChainLen = std::max(q3diDbr->sequenceReader->getMaxSeqLen()+1, t3diDbr->sequenceReader->getMaxSeqLen()+1);
         maxResLen = maxChainLen * 2;
         tmAligner = new TMaligner(maxResLen, false, true, false);
@@ -679,9 +1105,6 @@ public:
         delete tmAligner;
         for (size_t i = 0; i < workerAligners.size(); i++) {
             delete workerAligners[i];
-        }
-        for (size_t i = 0; i < assignmentAligners.size(); i++) {
-            delete assignmentAligners[i];
         }
     }
 
@@ -804,7 +1227,7 @@ public:
         searchResult.dbResidueLen = dbResLen;
         searchResult.alnVec.swap(currAlns);
         currAlns.clear();
-        searchResult.standardize(monomerIncludeMode);
+        searchResult.dropInvalid(monomerIncludeMode);
     }
 
     void getSearchResultByDbComplexParallel(unsigned int qComplexId, unsigned int dbComplexId, std::vector<unsigned int> &qChainKeys, std::vector<unsigned int> &dbChainKeys, unsigned int dbResLen, alignmentLinesMap_t &alignmentLinesMap, SearchResult &searchResult, int extra) {
@@ -953,24 +1376,49 @@ public:
         searchResult.dbResidueLen = dbResLen;
         searchResult.alnVec.swap(currAlns);
         currAlns.clear();
-        searchResult.standardize(monomerIncludeMode);
+        searchResult.dropInvalid(monomerIncludeMode);
     }
-    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates) {
+
+    void reserveAligner(const SearchResult &searchResult) {
         if (maxResLen < maxChainLen * std::min(searchResult.qChainKeys.size(),  searchResult.dbChainKeys.size())) {
             delete tmAligner;
             maxResLen = std::max(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size()) * maxChainLen;
             tmAligner = new TMaligner(maxResLen, false, true, false);
         }
+    }
+
+    void getCandidates(SearchResult &searchResult, std::vector<AssignmentCandidate> &candidates, float chainTmThr, int covMode) {
+        candidates.clear();
+        reserveAligner(searchResult);
         finalClusters.clear();
-        DBSCANCluster dbscanCluster(searchResult, finalClusters, minAssignedChainsRatio);
-        if (!dbscanCluster.getAlnClusters()) {
-            finalClusters.clear();
-            return;
+        ChainAssigner chainAssigner(searchResult, finalClusters, minAssignedChainsRatio, nestedThreads, minAlignedChains, &candidates);
+        chainAssigner.setChainTmSeeding(chainTmThr, covMode);
+        if (!chainAssigner.getAlnClusters()) {
+            candidates.clear();
         }
-        const int extra = claimSpareThreads((int) std::min((size_t) nestedThreads, finalClusters.size()) - 1);
-        if (extra > 0) {
-            getAssignmentsParallel(searchResult, assignments, keepCoordinates, extra);
-            releaseSpareThreads(extra);
+        finalClusters.clear();
+    }
+
+    static void buildAssignment(SearchResult &searchResult, const cluster_t &mapping, Assignment &assignment) {
+        assignment = Assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
+        for (auto alnIdx : mapping) {
+            assignment.appendChainToChainAln(searchResult.alnVec[alnIdx]);
+        }
+    }
+
+    bool scoreAssignment(Assignment &assignment) {
+        if (!assignment.getTmScore(*tmAligner)) {
+            return false;
+        }
+        assignment.updateResultToWriteLines();
+        return true;
+    }
+
+    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates) {
+        reserveAligner(searchResult);
+        finalClusters.clear();
+        ChainAssigner chainAssigner(searchResult, finalClusters, minAssignedChainsRatio, nestedThreads, minAlignedChains);
+        if (!chainAssigner.getAlnClusters()) {
             finalClusters.clear();
             return;
         }
@@ -992,55 +1440,6 @@ public:
         finalClusters.clear();
     }
 
-    void getAssignmentsParallel(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates, int extra) {
-        std::vector<const cluster_t *> clusters;
-        clusters.reserve(finalClusters.size());
-        for (const cluster_t &cluster : finalClusters) {
-            clusters.push_back(&cluster);
-        }
-        if (assignmentAlignerLen < maxResLen) {
-            for (size_t i = 0; i < assignmentAligners.size(); i++) {
-                delete assignmentAligners[i];
-            }
-            assignmentAligners.clear();
-            assignmentAlignerLen = maxResLen;
-        }
-        while (assignmentAligners.size() < (size_t) extra) {
-            assignmentAligners.push_back(new TMaligner(assignmentAlignerLen, false, true, false));
-        }
-        std::vector<Assignment> results(clusters.size());
-        std::vector<char> ok(clusters.size(), 0);
-#pragma omp parallel num_threads(1 + extra)
-        {
-            int workerIdx = 0;
-#ifdef OPENMP
-            workerIdx = omp_get_thread_num();
-#endif
-            TMaligner *aligner = (workerIdx == 0) ? tmAligner : assignmentAligners[workerIdx - 1];
-#pragma omp for schedule(dynamic, 1)
-            for (size_t k = 0; k < clusters.size(); k++) {
-                Assignment &assignment = results[k];
-                assignment = Assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
-                for (auto alnIdx : *clusters[k]) {
-                    assignment.appendChainToChainAln(searchResult.alnVec[alnIdx]);
-                }
-                if (!assignment.getTmScore(*aligner)) {
-                    continue;
-                }
-                assignment.updateResultToWriteLines();
-                if (!keepCoordinates) {
-                    assignment.releaseCoordinates();
-                }
-                ok[k] = 1;
-            }
-        }
-        for (size_t k = 0; k < clusters.size(); k++) {
-            if (ok[k]) {
-                assignments.emplace_back(std::move(results[k]));
-            }
-        }
-    }
-
 private:
     IndexReader *q3diDbr;
     IndexReader *t3diDbr;
@@ -1051,9 +1450,8 @@ private:
     const float minAssignedChainsRatio;
     const int monomerIncludeMode;
     const int nestedThreads;
+    const int minAlignedChains;
     std::vector<TMaligner *> workerAligners;
-    std::vector<TMaligner *> assignmentAligners;
-    unsigned int assignmentAlignerLen = 0;
     TMaligner *tmAligner;
     unsigned int maxChainLen;
     unsigned int maxResLen;
@@ -1213,18 +1611,25 @@ public:
             }
         }
     }
-    bool evaluateAssignment(
+    bool filterAssignment(
+        unsigned int assignmentId,
         Assignment &assignment,
+        std::map<unsigned int, std::vector<Assignment>> &tCompBestAssignment,
         chainKeyToComplexId_t &dbChainKeyToComplexIdMap,
         complexIdToChainKeys_t &dbComplexIdToChainKeysMap,
-        unsigned int &tComplexIdOut,
-        float &adjustAlnLenOut
+        bool trial = false,
+        float *adjustAlnLenOut = NULL
     ) 
     {
+        if (!interfaceReady_) {
+            computeInterfaceRegion();
+            interfaceReady_ = true;
+        }
         unsigned int tComplexId = 0;
         unsigned int qalnlen = 0;
         unsigned int talnlen = 0;
         float adjustAlnLen = 0;
+        assignment.assignmentId = assignmentId;
         assignment.filterResult.clear();
         size_t alnChainNum = assignment.chainToChainResults.size();
 
@@ -1272,7 +1677,8 @@ public:
         }
 
         // check if multimer tm matches the threshold parameter
-        if (par_.covMode == Parameters::COV_MODE_BIDIRECTIONAL && (assignment.qTmScore < par_.filtMultTmThr || assignment.dbTmScore < par_.filtMultTmThr)) {
+        if (trial) {
+        } else if (par_.covMode == Parameters::COV_MODE_BIDIRECTIONAL && (assignment.qTmScore < par_.filtMultTmThr || assignment.dbTmScore < par_.filtMultTmThr)) {
             return false;
         } else if (par_.covMode == Parameters::COV_MODE_TARGET && assignment.dbTmScore < par_.filtMultTmThr) {
             return false;
@@ -1293,85 +1699,15 @@ public:
         if(! Util::hasCoverage(par_.covThr, par_.covMode, qCov, tCov)){
             return false;
         }
-        // chain by chain tmscore
-        unsigned int matchLen = 0;
-        for (unsigned int qidx = 0; qidx < alnChainNum; qidx++) {
-            unsigned int qmatchLen = assignment.matchLenVec[qidx];
-            Coordinates tmt(qmatchLen), tchain(qmatchLen);
-            for (unsigned int residx = matchLen; residx< qmatchLen + matchLen; residx++) {
-                tchain.x[residx - matchLen] = assignment.dbCaXVec[residx];
-                tchain.y[residx - matchLen] = assignment.dbCaYVec[residx];
-                tchain.z[residx - matchLen] = assignment.dbCaZVec[residx];
-            }
-            // fill t and u
-            float t[3];
-            float u[3][3];
-            std::string tmp;
-            int ti = 0;
-            const int tlen = static_cast<int>(tString.size());
-            for (int k=0; k<tlen; k++) {
-                if (k ==tlen-1) {
-                    t[ti] = std::stof(tmp);
-                } else if (tString[k] == ',') {
-                    t[ti] = std::stof(tmp);
-                    tmp.clear();
-                    ti++;
-                } else {
-                    tmp.push_back(tString[k]);
-                }
-            }
-            std::string tmp2;
-            int ui = 0;
-            int uj = 0;
-            const int ulen = static_cast<int>(uString.size());
-            for (int k=0; k < ulen; k++) {
-                if (k==ulen-1) {
-                    u[ui][uj] = std::stof(tmp2);
-                } else if (uString[k] == ',') {
-                    u[ui][uj] = std::stof(tmp2);
-                    tmp2.clear();
-                    uj++;
-                } else {
-                    tmp2.push_back(uString[k]);
-                }
-                if (uj == 3) {
-                    ui++;
-                    uj = 0;
-                }
-            }
-            // based on t and u, calculate chain tm
-            BasicFunction::do_rotation(tchain, tmt, qmatchLen, t, u);
-            float qD0 = tmD0(qChainLengths[qidx]);
-            float dbD0 = tmD0(dbChainLengths[qidx]);
-            float qD02 = qD0*qD0;
-            float dbD02 = dbD0*dbD0;
-            float qTmSum = 0;
-            float dbTmSum = 0;
-            for (unsigned int ci=0; ci<qmatchLen; ci++) {
-                float xa_x = assignment.qCaXVec[matchLen + ci];
-                float xa_y = assignment.qCaYVec[matchLen + ci];
-                float xa_z = assignment.qCaZVec[matchLen + ci];
-                float ya_x = tmt.x[ci];
-                float ya_y = tmt.y[ci];
-                float ya_z = tmt.z[ci];
-                float di = BasicFunction::dist(xa_x, xa_y, xa_z, ya_x, ya_y, ya_z);
-                qTmSum += 1/(1+di/qD02);
-                dbTmSum += 1/(1+di/dbD02);
-            }
-            float qTmScore = qTmSum / qChainLengths[qidx];
-            float dbTmScore = dbTmSum / dbChainLengths[qidx];
-            qTMscores[qidx] = qTmScore;
-            dbTMscores[qidx] = dbTmScore;
-            matchLen+=qmatchLen;
+        if (par_.filtChainTmThr > 0 && par_.covMode == Parameters::COV_MODE_BIDIRECTIONAL && (dbChainNum != qChainKeys_.size() || dbChainNum != alnChainNum)) {
+            return false;
         }
+        computeChainTms(assignment, uString, tString, qChainLengths, dbChainLengths, qTMscores, dbTMscores);
         if (par_.filtChainTmThr > 0) {
             // check chain-tm-threshold 
             // if cov-mode 0, every chain should be aligned, every tm scores should be higher than the threshold
             int chainpassNum = 0;
             if (par_.covMode == Parameters::COV_MODE_BIDIRECTIONAL) {
-                if (dbChainNum != qChainKeys_.size() || dbChainNum != alnChainNum) {
-                    return false;
-                }
                 for (size_t qidx = 0; qidx < alnChainNum; qidx++) {
                     if(qTMscores[qidx] < par_.filtChainTmThr) {
                         return false;
@@ -1485,6 +1821,12 @@ public:
                 return false;
             }
         }
+        if (adjustAlnLenOut != NULL) {
+            *adjustAlnLenOut = adjustAlnLen;
+        }
+        if (trial) {
+            return true;
+        }
         // write down qcov, tcov, qchaintms, tchaintms, interface lddt if everything passed
         std::string result;
         result.append(SSTR(qCov));
@@ -1508,9 +1850,94 @@ public:
         result.append(SSTR(interfaceLddt));
         assignment.filterResult = result;
 
-        tComplexIdOut = tComplexId;
-        adjustAlnLenOut = adjustAlnLen;
+        assignment.releaseCoordinates();
+        tCompBestAssignment[tComplexId].push_back(assignment);
         return true;
+    }
+
+    void computeChainTms(Assignment &assignment, const std::string &uString, const std::string &tString,
+                         const std::vector<int> &qChainLengths, const std::vector<int> &dbChainLengths,
+                         std::vector<float> &qTMscores, std::vector<float> &dbTMscores) const {
+        const size_t alnChainNum = assignment.chainToChainResults.size();
+        // chain by chain tmscore
+        unsigned int matchLen = 0;
+        for (unsigned int qidx = 0; qidx < alnChainNum; qidx++) {
+            unsigned int qmatchLen = assignment.matchLenVec[qidx];
+            Coordinates tmt(qmatchLen), tchain(qmatchLen);
+            for (unsigned int residx = matchLen; residx< qmatchLen + matchLen; residx++) {
+                tchain.x[residx - matchLen] = assignment.dbCaXVec[residx];
+                tchain.y[residx - matchLen] = assignment.dbCaYVec[residx];
+                tchain.z[residx - matchLen] = assignment.dbCaZVec[residx];
+            }
+            // fill t and u
+            float t[3];
+            float u[3][3];
+            std::string tmp;
+            int ti = 0;
+            const int tlen = static_cast<int>(tString.size());
+            for (int k=0; k<tlen; k++) {
+                if (k ==tlen-1) {
+                    t[ti] = std::stof(tmp);
+                } else if (tString[k] == ',') {
+                    t[ti] = std::stof(tmp);
+                    tmp.clear();
+                    ti++;
+                } else {
+                    tmp.push_back(tString[k]);
+                }
+            }
+            std::string tmp2;
+            int ui = 0;
+            int uj = 0;
+            const int ulen = static_cast<int>(uString.size());
+            for (int k=0; k < ulen; k++) {
+                if (k==ulen-1) {
+                    u[ui][uj] = std::stof(tmp2);
+                } else if (uString[k] == ',') {
+                    u[ui][uj] = std::stof(tmp2);
+                    tmp2.clear();
+                    uj++;
+                } else {
+                    tmp2.push_back(uString[k]);
+                }
+                if (uj == 3) {
+                    ui++;
+                    uj = 0;
+                }
+            }
+            // based on t and u, calculate chain tm
+            BasicFunction::do_rotation(tchain, tmt, qmatchLen, t, u);
+            float qD0 = tmD0(qChainLengths[qidx]);
+            float dbD0 = tmD0(dbChainLengths[qidx]);
+            float qD02 = qD0*qD0;
+            float dbD02 = dbD0*dbD0;
+            float qTmSum = 0;
+            float dbTmSum = 0;
+            for (unsigned int ci=0; ci<qmatchLen; ci++) {
+                float xa_x = assignment.qCaXVec[matchLen + ci];
+                float xa_y = assignment.qCaYVec[matchLen + ci];
+                float xa_z = assignment.qCaZVec[matchLen + ci];
+                float ya_x = tmt.x[ci];
+                float ya_y = tmt.y[ci];
+                float ya_z = tmt.z[ci];
+                float di = BasicFunction::dist(xa_x, xa_y, xa_z, ya_x, ya_y, ya_z);
+                qTmSum += 1/(1+di/qD02);
+                dbTmSum += 1/(1+di/dbD02);
+            }
+            float qTmScore = qTmSum / qChainLengths[qidx];
+            float dbTmScore = dbTmSum / dbChainLengths[qidx];
+            qTMscores[qidx] = qTmScore;
+            dbTMscores[qidx] = dbTmScore;
+            matchLen+=qmatchLen;
+        }
+    }
+
+    float chainTmThreshold() const {
+        return par_.filtChainTmThr;
+    }
+
+    int covMode() const {
+        return par_.covMode;
     }
 
 private:
@@ -1521,9 +1948,102 @@ private:
 
     std::vector<std::vector<unsigned int>> qInterfaceVec_;
     std::map<unsigned int, unsigned int> qChainKeyTochainIdx_;
+    bool interfaceReady_ = false;
     unsigned int thread_idx;
 };
 
+
+static void filterComplexPair(
+    ComplexScorer &complexScorer,
+    ComplexFilter &filter,
+    SearchResult &searchResult,
+    std::vector<AssignmentCandidate> &candidates,
+    std::map<unsigned int, std::vector<Assignment>> &tCompBestAssignment,
+    chainKeyToComplexId_t &dbChainKeyToComplexIdMap,
+    complexIdToChainKeys_t &dbComplexIdToChainKeysMap,
+    unsigned int &assignmentId
+) {
+    complexScorer.getCandidates(searchResult, candidates, filter.chainTmThreshold(), filter.covMode());
+    if (candidates.empty()) {
+        return;
+    }
+    std::map<unsigned int, std::vector<Assignment>> unused;
+    std::vector<std::pair<float, size_t>> expected;
+    Assignment assignment;
+    auto setTransform = [](Assignment &asg, const RigidTransform &tr) {
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                asg.tmResult.u[i][j] = tr.R[3 * i + j];
+            }
+            asg.tmResult.t[i] = tr.T[i];
+        }
+        asg.qTmScore = 0.0;
+        asg.dbTmScore = 0.0;
+        asg.updateResultToWriteLines();
+    };
+    for (size_t c = 0; c < candidates.size(); c++) {
+        if (!candidates[c].hasTransform) {
+            expected.emplace_back(std::numeric_limits<float>::max(), c);
+            continue;
+        }
+        ComplexScorer::buildAssignment(searchResult, candidates[c].mapping, assignment);
+        setTransform(assignment, candidates[c].tr);
+        float adjustAlnLen = 0.0f;
+        if (filter.filterAssignment(assignmentId, assignment, unused, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap, true, &adjustAlnLen)) {
+            expected.emplace_back(adjustAlnLen, c);
+        }
+    }
+    auto chainsOf = [&searchResult](const cluster_t &mapping, std::vector<unsigned int> &q, std::vector<unsigned int> &t) {
+        q.clear();
+        t.clear();
+        for (unsigned int i : mapping) {
+            q.push_back(searchResult.alnVec[i].qChain.chainKey);
+            t.push_back(searchResult.alnVec[i].dbChain.chainKey);
+        }
+        std::sort(q.begin(), q.end());
+        std::sort(t.begin(), t.end());
+    };
+    auto shares = [](const std::vector<unsigned int> &a, const std::vector<unsigned int> &b) {
+        size_t i = 0, j = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]) return true;
+            if (a[i] < b[j]) i++; else j++;
+        }
+        return false;
+    };
+    std::vector<std::vector<unsigned int>> keptQ, keptT;
+    auto scoreAndFilter = [&](const cluster_t &mapping) -> bool {
+        ComplexScorer::buildAssignment(searchResult, mapping, assignment);
+        if (!complexScorer.scoreAssignment(assignment)) {
+            return false;
+        }
+        if (!filter.filterAssignment(assignmentId++, assignment, tCompBestAssignment, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap)) {
+            return false;
+        }
+        std::vector<unsigned int> q, t;
+        chainsOf(mapping, q, t);
+        keptQ.push_back(q);
+        keptT.push_back(t);
+        return true;
+    };
+    std::vector<unsigned int> q, t;
+    bool bestTried = false;
+    for (const auto &e : expected) {
+        chainsOf(candidates[e.second].mapping, q, t);
+        bool different = true;
+        for (size_t k = 0; k < keptQ.size() && different; k++) {
+            different = !shares(q, keptQ[k]) || !shares(t, keptT[k]);
+        }
+        if (!different) {
+            continue;
+        }
+        bestTried |= (e.second == 0);
+        scoreAndFilter(candidates[e.second].mapping);
+    }
+    if (keptQ.empty() && !bestTried && !candidates[0].mapping.empty()) {
+        scoreAndFilter(candidates[0].mapping);
+    }
+}
 
 static void getlookupInfo(
         IndexReader* dbr,
@@ -1679,6 +2199,7 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
             dbChainKeyToComplexSlotVec[it->first] = slotIt->second;
         }
     }
+
     const bool useFilter = (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0);
     spareThreads = 0;
     Debug::Progress progress(qComplexIndices.size());
@@ -1703,8 +2224,9 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
         unsigned int dbComplexEpoch = 0;
         SearchResult searchResult;
         std::vector<Assignment> assignments;
-        std::map<unsigned int, std::pair<Assignment, float>> tCompBestAssignment;
-        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, alnDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode, par.threads);
+        std::map<unsigned int, std::vector<Assignment>> tCompBestAssignment;
+        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, alnDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode, par.threads, par.minAlignedChains);
+        std::vector<AssignmentCandidate> candidates;
 #pragma omp for schedule(dynamic, 1) nowait
         // for each q complex
         for (size_t qCompIdx = 0; qCompIdx < qComplexIndices.size(); qCompIdx++) {
@@ -1725,13 +2247,11 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
                 for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
                     resultWriter.writeData("", 0, qChainKeys[qChainKeyIdx], thread_idx);
                 }
+                progress.updateProgress();
                 continue;
             }
             ComplexFilter filter(qChainKeys, q3DiDbr, qCaDbr, par, thread_idx);
-            if (useFilter) {
-                filter.computeInterfaceRegion();
-            }
-            // for each db complex
+            unsigned int filterAssignmentId = 0;
             for (size_t dbIdx = 0; dbIdx < dbComplexIds.size(); dbIdx++) {
                 unsigned int dbComplexId = dbComplexIds[dbIdx];
                 std::vector<unsigned int> &dbChainKeys = dbComplexIdToChainKeysMap.at(dbComplexId);
@@ -1739,43 +2259,28 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
                 if (searchResult.alnVec.empty()) {
                     continue;
                 }
-                const size_t firstNew = assignments.size();
-                complexScorer.getAssignments(searchResult, assignments, useFilter);
                 if (useFilter) {
-                    for (size_t k = firstNew; k < assignments.size(); k++) {
-                        Assignment &assignment = assignments[k];
-                        assignment.filterPassed = filter.evaluateAssignment(assignment, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap, assignment.filterTComplexId, assignment.filterAdjustAlnLen);
-                        assignment.releaseCoordinates();
-                    }
+                    filterComplexPair(complexScorer, filter, searchResult, candidates, tCompBestAssignment, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap, filterAssignmentId);
+                } else {
+                    complexScorer.getAssignments(searchResult, assignments, false);
                 }
                 searchResult.clear();
             }
             SORT_SERIAL(assignments.begin(), assignments.end(), compareAssignment);
             // Filter when multimercluster OR filtering paramters are set by user.
             if (useFilter) {
-                // for each assignment, filter
-                for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                    Assignment &assignment = assignments[assignmentId];
-                    assignment.assignmentId = assignmentId;
-                    if (!assignment.filterPassed) {
-                        continue;
-                    }
-                    auto it = tCompBestAssignment.find(assignment.filterTComplexId);
-                    if (it == tCompBestAssignment.end() || assignment.filterAdjustAlnLen > it->second.second) {
-                        tCompBestAssignment[assignment.filterTComplexId] = {assignment, assignment.filterAdjustAlnLen};
-                    }
-                }
                 for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
                     resultToWrite.clear();
                     unsigned int & qKey = qChainKeys[qChainKeyIdx];
                     for(const auto &pair : tCompBestAssignment) {
-                        const Assignment &assignment = pair.second.first;
-                        currentResultToWrite.clear();
-                        assignment.getChainToChainResult(qKey, currentResultToWrite);
-                        if (currentResultToWrite.empty()) {
-                            continue;
+                        for (const Assignment &assignment : pair.second) {
+                            currentResultToWrite.clear();
+                            assignment.getChainToChainResult(qKey, currentResultToWrite);
+                            if (currentResultToWrite.empty()) {
+                                continue;
+                            }
+                            getResult(resultToWrite, currentResultToWrite, assignment);
                         }
-                        getResult(resultToWrite, currentResultToWrite, assignment);
                     }   
                     resultWriter.writeData(resultToWrite.c_str(), resultToWrite.length(), qKey, thread_idx);
                 }
