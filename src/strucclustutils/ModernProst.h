@@ -42,8 +42,9 @@ struct ModernProstLayer {
 
 class ModernProstModel {
 public:
-    ModernProstModel(const std::string & gguf_path, const std::string & device);
+    ModernProstModel(const std::string & gguf_path, const std::string & device, bool verbose = false);
     static std::vector<std::string> getGpuDevices();
+    static bool isMetalDevice(const std::string & name) { return name.compare(0, 3, "MTL") == 0 || name == "Metal"; }
     ~ModernProstModel();
     ModernProstModel(const ModernProstModel &) = delete;
     ModernProstModel & operator=(const ModernProstModel &) = delete;
@@ -58,7 +59,10 @@ public:
     ggml_context * ctx_w = nullptr;
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_t buf_w = nullptr;
+    void * map = nullptr;
+    size_t map_size = 0;
     bool gpu = false;
+    bool act16 = false;
 };
 
 struct ModernProstBatchPolicy {
@@ -103,7 +107,7 @@ private:
         std::vector<std::vector<int32_t>> ids;
         int n = 0, B = 0;
         Cached * c = nullptr;
-        std::vector<int32_t> tok, pos;
+        std::vector<int32_t> tok, pos, lens;
         std::vector<uint16_t> m16f, m16s;
         std::vector<float>    m32f, m32s;
     };
@@ -114,11 +118,14 @@ private:
                  std::vector<std::vector<float>> & logits_12st);
     ggml_cgraph * build_graph(Cached & c, int n_tokens, int n_seq);
     std::vector<int32_t> tokenize(const std::string & aa) const;
-    static int bucket_for(int n);
+    int bucket_for(int n) const;
 
     int n_threads = 1;
     ggml_backend_t backend = nullptr;
     bool own_backend = false;
+    using FillMasksFn = bool (*)(ggml_backend_t, ggml_tensor *, ggml_tensor *,
+                                 const int32_t *, int32_t, int32_t, int32_t);
+    FillMasksFn fill_masks_fn = nullptr;
     std::map<std::tuple<int,int,int>, Cached> cache;
     size_t cache_budget = SIZE_MAX;
 };

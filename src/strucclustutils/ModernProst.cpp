@@ -15,6 +15,11 @@
 #include <vector>
 #include <algorithm>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace {
 [[noreturn]] void fail(const std::string & msg) {
     fflush(stdout);
@@ -45,6 +50,16 @@ static ggml_tensor * mp_mul_mat(ggml_context * ctx, ggml_tensor * a, ggml_tensor
     return r;
 }
 
+static bool backend_supports_f16_act(ggml_backend_t backend, ggml_tensor * w) {
+    ggml_context * pctx = ggml_init({ ggml_tensor_overhead() * 5, nullptr, true });
+    ggml_tensor * x   = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, w->ne[0], 16);
+    ggml_tensor * mm  = mp_mul_mat(pctx, w, x, true);
+    ggml_tensor * add = ggml_add(pctx, mm, ggml_new_tensor_1d(pctx, GGML_TYPE_F32, w->ne[1]));
+    const bool ok = ggml_backend_supports_op(backend, mm) && ggml_backend_supports_op(backend, add);
+    ggml_free(pctx);
+    return ok;
+}
+
 ggml_tensor * layer_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, float eps) {
     ggml_tensor * n = ggml_norm(ctx, x, eps);
     return w ? ggml_mul(ctx, n, w) : n;
@@ -52,26 +67,34 @@ ggml_tensor * layer_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, f
 
 ggml_tensor * noble(ggml_context * ctx, ggml_tensor * x, const ModernProstNoble & n, bool f16 = false,
                     ggml_tensor * residual = nullptr) {
-    ggml_tensor * base = mp_mul_mat(ctx, n.linear, x, f16);
+    GGML_ASSERT(residual != x);
+    const bool out_f16 = f16 && (residual == nullptr || residual->type == GGML_TYPE_F16);
+    ggml_tensor * base = mp_mul_mat(ctx, n.linear, x, out_f16);
+    if (residual != nullptr) {
+        base = ggml_add_inplace(ctx, residual, base);
+    }
     if (n.w_down == nullptr) {
-        return residual ? ggml_add(ctx, base, residual) : base;
+        return base;
     }
     ggml_tensor * h = mp_mul_mat(ctx, n.w_down, x, f16);
     h = ggml_cos(ctx, ggml_add(ctx, h, n.phi1));
     h = mp_mul_mat(ctx, n.m, h, f16);
     h = ggml_cos(ctx, ggml_add(ctx, h, n.phi2));
-    ggml_tensor * y = ggml_add(ctx, base, mp_mul_mat(ctx, n.w_up, h, f16));
-    return residual ? ggml_add(ctx, y, residual) : y;
+    return ggml_add_inplace(ctx, base, mp_mul_mat(ctx, n.w_up, h, out_f16));
 }
 
 }
 
 
+static bool g_mp_verbose = false;
 static void mp_quiet_log(ggml_log_level level, const char * text, void *) {
-    if (level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
+    if (g_mp_verbose || level >= GGML_LOG_LEVEL_WARN) {
+        fputs(text, stderr);
+    }
 }
 
-ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::string & device) {
+ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::string & device, bool verbose) {
+    g_mp_verbose = verbose;
     ggml_log_set(mp_quiet_log, nullptr);
     ggml_context * meta = nullptr;
     gguf_init_params gp = {  true,  &meta };
@@ -119,21 +142,27 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
         }
     }
 
+    ggml_backend_dev_t dev = nullptr;
     if (device.empty() || device == "cpu" || device == "CPU") {
         backend = ggml_backend_cpu_init();
         gpu = false;
     } else {
-        ggml_backend_dev_t dev = ggml_backend_dev_by_name(device.c_str());
+        dev = ggml_backend_dev_by_name(device.c_str());
         if (dev == nullptr) fail("ModernProst: no ggml device named " + device);
         backend = ggml_backend_dev_init(dev, nullptr);
         if (backend == nullptr) fail("ModernProst: cannot init backend for " + device);
         gpu = true;
     }
 
-    const bool upcast = !gpu;
+    const bool fast_f16_cpu = ggml_cpu_has_avx512()
+        || (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c())
+        || ggml_cpu_has_neon();
+    const bool upcast_1d = !gpu;
+    const bool upcast_2d = !gpu && !fast_f16_cpu;
     const int n_tensors = gguf_get_n_tensors(gguf);
     ggml_init_params ip = { ggml_tensor_overhead() * (n_tensors + 1), nullptr, true };
     ctx_w = ggml_init(ip);
+    bool all_same_type = true;
     for (int i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gguf, i);
         ggml_tensor * src  = ggml_get_tensor(meta, name);
@@ -141,37 +170,13 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
         if (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16) {
             fail(std::string("ModernProst: tensor ") + name + " has type " + ggml_type_name(src->type) + ", only F32 and F16 models are supported");
         }
-        const ggml_type t  = (upcast && src->type == GGML_TYPE_F16) ? GGML_TYPE_F32 : src->type;
+        const bool upcast = (src->ne[1] == 1) ? upcast_1d : upcast_2d;
+        const ggml_type t = (upcast && src->type == GGML_TYPE_F16) ? GGML_TYPE_F32 : src->type;
+        if (t != src->type) {
+            all_same_type = false;
+        }
         ggml_tensor * dst  = ggml_new_tensor(ctx_w, t, GGML_MAX_DIMS, src->ne);
         ggml_set_name(dst, name);
-    }
-    buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
-    if (buf_w == nullptr) fail("ModernProst: cannot allocate weights");
-
-    {
-        FILE * f = fopen(gguf_path.c_str(), "rb");
-        if (f == nullptr) fail("ModernProst: cannot open " + gguf_path);
-        const size_t data_off = gguf_get_data_offset(gguf);
-        std::vector<uint8_t> tmp;
-        for (int i = 0; i < n_tensors; ++i) {
-            const char * name = gguf_get_tensor_name(gguf, i);
-            ggml_tensor * dst = ggml_get_tensor(ctx_w, name);
-            const size_t off  = data_off + gguf_get_tensor_offset(gguf, i);
-            const size_t sz   = gguf_get_tensor_size(gguf, i);
-            tmp.resize(sz);
-            if (fseek(f, (long) off, SEEK_SET) != 0 || fread(tmp.data(), 1, sz, f) != sz) {
-                fclose(f);
-                fail(std::string("ModernProst: short read on ") + name);
-            }
-            if (gguf_get_tensor_type(gguf, i) == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-                std::vector<float> up(ggml_nelements(dst));
-                ggml_fp16_to_fp32_row((const ggml_fp16_t *) tmp.data(), up.data(), (int64_t) up.size());
-                ggml_backend_tensor_set(dst, up.data(), 0, ggml_nbytes(dst));
-            } else {
-                ggml_backend_tensor_set(dst, tmp.data(), 0, sz);
-            }
-        }
-        fclose(f);
     }
     ggml_free(meta);
 
@@ -220,62 +225,150 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
         }
     }
 
-    // fold the norm weights and the NoBLE frequencies into the following matrices
-    auto get = [](ggml_tensor * t) {
-        std::vector<float> v(ggml_nelements(t));
-        if (t->type == GGML_TYPE_F32) {
-            ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
-        } else {
-            std::vector<ggml_fp16_t> h(v.size());
-            ggml_backend_tensor_get(t, h.data(), 0, ggml_nbytes(t));
-            ggml_fp16_to_fp32_row(h.data(), v.data(), (int64_t) v.size());
-        }
-        return v;
-    };
-    auto put = [](ggml_tensor * t, const std::vector<float> & v) {
-        if (t->type == GGML_TYPE_F32) {
-            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
-        } else {
-            std::vector<ggml_fp16_t> h(v.size());
-            ggml_fp32_to_fp16_row(v.data(), h.data(), (int64_t) v.size());
-            ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
-        }
-    };
-    auto scale = [&](ggml_tensor * W, const std::vector<float> & s, bool by_input) {
-        std::vector<float> w = get(W);
-        const int64_t n_in = W->ne[0], n_out = ggml_nelements(W) / n_in;
-        if ((int64_t) s.size() != (by_input ? n_in : n_out)) {
-            fail(std::string("ModernProst: cannot fold scale into ") + ggml_get_name(W));
-        }
-        for (int64_t o = 0; o < n_out; ++o) {
-            for (int64_t i = 0; i < n_in; ++i) {
-                w[o * n_in + i] *= by_input ? s[i] : s[o];
+    // plan norm and NoBLE frequency folding on host before upload (single GPU copy)
+    struct FoldSpec { const ggml_tensor * in_s = nullptr; const ggml_tensor * out_s = nullptr; };
+    std::map<const ggml_tensor *, FoldSpec> folds;
+    for (const ModernProstLayer & L : layers) {
+        if (L.attn_norm) {
+            folds[L.qkv.linear].in_s = L.attn_norm;
+            if (L.qkv.w_down) {
+                folds[L.qkv.w_down].in_s = L.attn_norm;
             }
         }
-        put(W, w);
-    };
-    for (ModernProstLayer & L : layers) {
-        if (L.attn_norm) {
-            const std::vector<float> g = get(L.attn_norm);
-            scale(L.qkv.linear, g, true);
-            if (L.qkv.w_down) scale(L.qkv.w_down, g, true);
-        }
-        scale(L.ffn_up, get(L.mlp_norm), true);
-        for (ModernProstNoble * n : { &L.qkv, &L.out }) {
-            if (n->w_down == nullptr) continue;
-            scale(n->w_down, get(n->omega1), false);
-            scale(n->m,      get(n->omega2), false);
+        folds[L.ffn_up].in_s = L.mlp_norm;
+        for (const ModernProstNoble * n : { &L.qkv, &L.out }) {
+            if (n->w_down == nullptr) {
+                continue;
+            }
+            folds[n->w_down].out_s = n->omega1;
+            folds[n->m].out_s      = n->omega2;
         }
     }
-    const std::vector<float> gf = get(final_norm);
-    scale(head_3di, gf, true);
-    scale(head_12st, gf, true);
+    folds[head_3di].in_s  = final_norm;
+    folds[head_12st].in_s = final_norm;
+
+    const size_t data_off = gguf_get_data_offset(gguf);
+    const bool cpu_mmap = !gpu && all_same_type;
+    {
+        int fd = open(gguf_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            fail("ModernProst: cannot open " + gguf_path);
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            fail("ModernProst: cannot stat " + gguf_path);
+        }
+        map_size = (size_t) st.st_size;
+        map = mmap(nullptr, map_size, cpu_mmap ? (PROT_READ | PROT_WRITE) : PROT_READ,
+                   cpu_mmap ? MAP_PRIVATE : MAP_SHARED, fd, 0);
+        close(fd);
+        if (map == MAP_FAILED) {
+            map = nullptr;
+            fail("ModernProst: mmap failed for " + gguf_path);
+        }
+    }
+
+    auto decode_f32 = [](const void * src, ggml_type stype, int64_t ne, std::vector<float> & out) {
+        out.resize((size_t) ne);
+        if (stype == GGML_TYPE_F32) {
+            memcpy(out.data(), src, (size_t) ne * sizeof(float));
+        } else {
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) src, out.data(), ne);
+        }
+    };
+    auto read_scale = [&](const ggml_tensor * t, std::vector<float> & out) {
+        const int64_t idx = gguf_find_tensor(gguf, ggml_get_name(t));
+        decode_f32((const char *) map + data_off + gguf_get_tensor_offset(gguf, idx),
+                   gguf_get_tensor_type(gguf, idx), ggml_nelements(t), out);
+    };
+
+    std::vector<float> w, s_in, s_out;
+    std::vector<ggml_fp16_t> h;
+    auto prepare_tensor = [&](ggml_tensor * dst, const void * src, ggml_type stype, const FoldSpec * fs) -> const char * {
+        decode_f32(src, stype, ggml_nelements(dst), w);
+        if (fs != nullptr) {
+            const int64_t n_in = dst->ne[0], n_out = ggml_nelements(dst) / n_in;
+            if (fs->in_s) {
+                read_scale(fs->in_s, s_in);
+            }
+            if (fs->out_s) {
+                read_scale(fs->out_s, s_out);
+            }
+            if ((fs->in_s && (int64_t) s_in.size() != n_in) || (fs->out_s && (int64_t) s_out.size() != n_out)) {
+                fail(std::string("ModernProst: cannot fold scale into ") + ggml_get_name(dst));
+            }
+            for (int64_t o = 0; o < n_out; ++o) {
+                const float so = fs->out_s ? s_out[o] : 1.0f;
+                float * row = w.data() + o * n_in;
+                for (int64_t i = 0; i < n_in; ++i) {
+                    row[i] = (fs->in_s ? row[i] * s_in[i] : row[i]) * so;
+                }
+            }
+        }
+        if (dst->type == GGML_TYPE_F16) {
+            h.resize(w.size());
+            ggml_fp32_to_fp16_row(w.data(), h.data(), (int64_t) w.size());
+            return (const char *) h.data();
+        }
+        return (const char *) w.data();
+    };
+
+    if (cpu_mmap) {
+        buf_w = ggml_backend_cpu_buffer_from_ptr((char *) map + data_off, map_size - data_off);
+        if (buf_w == nullptr) {
+            fail("ModernProst: cannot bind mmap weights");
+        }
+        for (int i = 0; i < n_tensors; ++i) {
+            ggml_tensor * dst = ggml_get_tensor(ctx_w, gguf_get_tensor_name(gguf, i));
+            ggml_backend_tensor_alloc(buf_w, dst, (char *) map + data_off + gguf_get_tensor_offset(gguf, i));
+        }
+        for (const auto & kv : folds) {
+            ggml_tensor * W = const_cast<ggml_tensor *>(kv.first);
+            memcpy(W->data, prepare_tensor(W, W->data, W->type, &kv.second), ggml_nbytes(W));
+        }
+    } else {
+        buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        if (buf_w == nullptr) {
+            fail("ModernProst: cannot allocate weights");
+        }
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        const size_t chunk = 64u << 20;
+        ggml_backend_buffer_t stage = host_buft ? ggml_backend_buft_alloc_buffer(host_buft, chunk) : nullptr;
+        char * sbuf = stage ? (char *) ggml_backend_buffer_get_base(stage) : nullptr;
+        for (int i = 0; i < n_tensors; ++i) {
+            ggml_tensor * dst = ggml_get_tensor(ctx_w, gguf_get_tensor_name(gguf, i));
+            const ggml_type stype = gguf_get_tensor_type(gguf, i);
+            const char * src = (const char *) map + data_off + gguf_get_tensor_offset(gguf, i);
+            auto fit = folds.find(dst);
+            const char * ptr = (fit == folds.end() && stype == dst->type)
+                ? src : prepare_tensor(dst, src, stype, fit != folds.end() ? &fit->second : nullptr);
+            const size_t nb = ggml_nbytes(dst);
+            if (!sbuf) {
+                ggml_backend_tensor_set(dst, ptr, 0, nb);
+            } else {
+                for (size_t done = 0; done < nb; done += chunk) {
+                    const size_t n = std::min(chunk, nb - done);
+                    memcpy(sbuf, ptr + done, n);
+                    ggml_backend_tensor_set(dst, sbuf, done, n);
+                }
+            }
+        }
+        if (stage) {
+            ggml_backend_buffer_free(stage);
+        }
+        munmap(map, map_size);
+        map = nullptr;
+        map_size = 0;
+    }
+    act16 = gpu && !layers.empty() && backend_supports_f16_act(backend, layers[0].qkv.linear);
 }
 
 ModernProstModel::~ModernProstModel() {
     if (buf_w)   ggml_backend_buffer_free(buf_w);
     if (ctx_w)   ggml_free(ctx_w);
     if (backend) ggml_backend_free(backend);
+    if (map)     munmap(map, map_size);
     if (gguf)    gguf_free(gguf);
 }
 
@@ -287,6 +380,11 @@ ModernProst::ModernProst(ModernProstModel & m, int threads) : model(m), n_thread
     } else {
         backend = model.backend;
     }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (dev != nullptr) {
+        fill_masks_fn = (FillMasksFn) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_fill_seq_masks_f16_async");
+    }
 }
 
 ModernProst::~ModernProst() {
@@ -297,9 +395,12 @@ ModernProst::~ModernProst() {
     if (own_backend) ggml_backend_free(backend);
 }
 
-int ModernProst::bucket_for(int n) {
-    int step = 8;
-    while (step * 32 < n) step *= 2;
+int ModernProst::bucket_for(int n) const {
+    int step = model.gpu ? 32 : 8;
+    const int limit = model.gpu ? 8 : 32;
+    while (step * limit < n) {
+        step *= 2;
+    }
     return ((n + step - 1) / step) * step;
 }
 
@@ -335,7 +436,7 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
     const bool hd_ok = (hd == 32 || hd == 64 || hd == 80 || hd == 96 || hd == 112
                         || hd == 128 || hd == 192 || hd == 256);
     const bool use_flash = hd_ok;
-    const bool act16 = model.gpu && use_flash;
+    const bool act16 = model.act16 && use_flash;
     const ggml_type mtype = use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
     c.mask_f16 = use_flash;
     c.mask_full = ggml_new_tensor_4d(ctx, mtype, n_tokens, n_tokens, 1, n_seq);
@@ -345,14 +446,17 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
 
     ggml_tensor * cur = ggml_get_rows(ctx, model.tok_embd, c.inp_tokens);
     cur = layer_norm(ctx, cur, model.embd_norm, hp.eps);
-    if (act16) cur = ggml_cast(ctx, cur, GGML_TYPE_F16);
 
+    bool use_f16_fa = act16;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const ModernProstLayer & L = model.layers[il];
         const bool sliding = model.hp.layer_is_sliding[il] != 0;
 
         ggml_tensor * residual = cur;
         ggml_tensor * x = L.attn_norm ? ggml_norm(ctx, cur, hp.eps) : cur;
+        if (act16) {
+            x = ggml_cast(ctx, x, GGML_TYPE_F16);
+        }
 
         ggml_tensor * qkv = noble(ctx, x, L.qkv, act16);
         const float theta = sliding ? hp.rope_local : hp.rope_global;
@@ -387,9 +491,16 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
         ggml_tensor * mask = sliding ? c.mask_slide : c.mask_full;
         if (use_flash) {
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
-            qp = act16 ? ggml_cast(ctx, qp, GGML_TYPE_F32) : ggml_cont(ctx, qp);
-            kqv = ggml_flash_attn_ext(ctx, qp, ggml_permute(ctx, k, 0, 2, 1, 3),
-                                      ggml_permute(ctx, v, 0, 2, 1, 3), mask, kq_scale, 0.0f, 0.0f);
+            ggml_tensor * kp = ggml_permute(ctx, k, 0, 2, 1, 3);
+            ggml_tensor * vp = ggml_permute(ctx, v, 0, 2, 1, 3);
+            kqv = ggml_flash_attn_ext(ctx, (act16 && !use_f16_fa) ? ggml_cast(ctx, qp, GGML_TYPE_F32) : qp, kp, vp, mask, kq_scale, 0.0f, 0.0f);
+            if (il == 0 && use_f16_fa && !ggml_backend_supports_op(backend, kqv)) {
+                use_f16_fa = false;
+                kqv = ggml_flash_attn_ext(ctx, ggml_cast(ctx, qp, GGML_TYPE_F32), kp, vp, mask, kq_scale, 0.0f, 0.0f);
+            }
+            if (sliding && hp.sliding_window > 0) {
+                ggml_flash_attn_ext_set_sliding_window(kqv, (int32_t) hp.sliding_window);
+            }
             kqv = ggml_reshape_2d(ctx, kqv, n_embd, n_tot);
         } else {
             q = ggml_reshape_4d(ctx, q, head_dim, n_head, n_tokens, n_seq);
@@ -404,14 +515,19 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
             kqv = ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), n_embd, n_tot);
         }
 
-        if (act16) kqv = ggml_cast(ctx, kqv, GGML_TYPE_F16);
+        if (act16 && kqv->type != GGML_TYPE_F16) {
+            kqv = ggml_cast(ctx, kqv, GGML_TYPE_F16);
+        }
         cur = noble(ctx, kqv, L.out, act16, residual);
 
         ggml_tensor * res2 = cur;
         ggml_tensor * h = ggml_norm(ctx, cur, hp.eps);
+        if (act16) {
+            h = ggml_cast(ctx, h, GGML_TYPE_F16);
+        }
         h = mp_mul_mat(ctx, L.ffn_up, h, act16);
         h = ggml_swiglu_swapped(ctx, h);
-        cur = ggml_add(ctx, res2, mp_mul_mat(ctx, L.ffn_down, h, act16));
+        cur = ggml_add_inplace(ctx, res2, mp_mul_mat(ctx, L.ffn_down, h));
     }
 
     cur = ggml_norm(ctx, cur, hp.eps);
@@ -446,7 +562,7 @@ ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot, 
         if (!ggml_backend_supports_op(backend, t)) {
             std::string why;
             if (t->op == GGML_OP_FLASH_ATTN_EXT) {
-                why = " for head size " + std::to_string(model.hp.head_dim) + " (CUDA builds have FlashAttention for head size 32 only)";
+                why = " for head size " + std::to_string(model.hp.head_dim) + " (CUDA/HIP builds have FlashAttention for head sizes 32 and 64 only)";
             }
             fail(std::string("ModernProst: ") + ggml_backend_name(backend) + " cannot run " + ggml_op_desc(t) + why);
         }
@@ -459,7 +575,7 @@ ModernProst::Cached * ModernProst::get_graph(int n_tokens, int n_seq, int slot, 
         c.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
         ok = ggml_gallocr_reserve(c.galloc, c.gf);
     }
-    if (!ok) {
+    if (!ok || !ggml_gallocr_alloc_graph(c.galloc, c.gf)) {
         ggml_gallocr_free(c.galloc);
         ggml_free(c.ctx);
         return nullptr;
@@ -519,12 +635,18 @@ bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int 
     const size_t tot = (size_t) n * B;
     st.tok.assign(tot, 0);
     st.pos.resize(tot);
+    st.lens.resize(B);
     for (int b = 0; b < B; ++b) {
+        st.lens[b] = (int32_t) st.ids[b].size();
         for (int i = 0; i < n; ++i) {
             const size_t o = (size_t) b * n + i;
             st.tok[o] = i < (int) st.ids[b].size() ? st.ids[b][i] : 0;
             st.pos[o] = i;
         }
+    }
+
+    if (st.c->mask_f16 && fill_masks_fn != nullptr) {
+        return true;
     }
 
     const int w = (int) model.hp.sliding_window;
@@ -556,15 +678,18 @@ bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int 
 
 bool ModernProst::upload(Staged & st) {
     Cached * c = st.c;
-    if (!ggml_gallocr_alloc_graph(c->galloc, c->gf)) return false;
-    ggml_backend_tensor_set(c->inp_tokens, st.tok.data(), 0, st.tok.size() * sizeof(int32_t));
-    ggml_backend_tensor_set(c->inp_pos,    st.pos.data(), 0, st.pos.size() * sizeof(int32_t));
+    ggml_backend_tensor_set_async(backend, c->inp_tokens, st.tok.data(), 0, st.tok.size() * sizeof(int32_t));
+    ggml_backend_tensor_set_async(backend, c->inp_pos,    st.pos.data(), 0, st.pos.size() * sizeof(int32_t));
+    if (c->mask_f16 && fill_masks_fn != nullptr) {
+        return fill_masks_fn(
+            backend, c->mask_full, c->mask_slide, st.lens.data(), st.n, st.B, (int32_t) model.hp.sliding_window);
+    }
     if (c->mask_f16) {
-        ggml_backend_tensor_set(c->mask_full,  st.m16f.data(), 0, st.m16f.size() * sizeof(uint16_t));
-        ggml_backend_tensor_set(c->mask_slide, st.m16s.data(), 0, st.m16s.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set_async(backend, c->mask_full,  st.m16f.data(), 0, st.m16f.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set_async(backend, c->mask_slide, st.m16s.data(), 0, st.m16s.size() * sizeof(uint16_t));
     } else {
-        ggml_backend_tensor_set(c->mask_full,  st.m32f.data(), 0, st.m32f.size() * sizeof(float));
-        ggml_backend_tensor_set(c->mask_slide, st.m32s.data(), 0, st.m32s.size() * sizeof(float));
+        ggml_backend_tensor_set_async(backend, c->mask_full,  st.m32f.data(), 0, st.m32f.size() * sizeof(float));
+        ggml_backend_tensor_set_async(backend, c->mask_slide, st.m32s.data(), 0, st.m32s.size() * sizeof(float));
     }
     return true;
 }
@@ -615,29 +740,43 @@ const float BIT_FACTOR = 8.0f;
 
 void logits_to_record(const float * logits, size_t len, int k,
                       const float * bg, std::vector<uint8_t> & out) {
-    out.assign(len * 25, 0);
-    std::vector<float> p(20, 0.0f);
+    out.resize(len * 25);
+    float log2_bg[20];
+    for (int i = 0; i < k; ++i) {
+        log2_bg[i] = log2f(bg[i]);
+    }
+    constexpr float LOG2E = 1.4426950408889634f;
+    float e[20];
     for (size_t t = 0; t < len; ++t) {
         const float * l = logits + t * k;
         float mx = l[0];
-        for (int i = 1; i < k; ++i) mx = std::max(mx, l[i]);
-        float sum = 0.0f;
-        for (int i = 0; i < k; ++i) { p[i] = expf(l[i] - mx); sum += p[i]; }
         int best = 0;
-        for (int i = 0; i < k; ++i) { p[i] /= sum; if (p[i] > p[best]) best = i; }
-        for (int i = k; i < 20; ++i) p[i] = 0.0f;
+        for (int i = 1; i < k; ++i) {
+            if (l[i] > mx) {
+                mx = l[i];
+                best = i;
+            }
+        }
+        float sum = 0.0f;
+        for (int i = 0; i < k; ++i) {
+            e[i] = expf(l[i] - mx);
+            sum += e[i];
+        }
+        const float log2_sum = log2f(sum);
 
         uint8_t * rec = out.data() + t * 25;
-        for (int i = 0; i < 20; ++i) {
+        for (int i = 0; i < k; ++i) {
             float v = -128.0f;
-            const float odds = p[i] / bg[i];
-            if (odds > 0.0f) {
-                v = log2f(odds) * BIT_FACTOR;
+            if (e[i] > 0.0f) {
+                v = ((l[i] - mx) * LOG2E - log2_sum - log2_bg[i]) * BIT_FACTOR;
                 v = v < 0.0f ? v - 0.5f : v + 0.5f;
             }
             if (v < -128.0f) v = -128.0f;
             if (v >  127.0f) v =  127.0f;
             rec[i] = (uint8_t) (int8_t) (int) v;
+        }
+        for (int i = k; i < 20; ++i) {
+            rec[i] = (uint8_t) (int8_t) (-128);
         }
         rec[20] = (uint8_t) best;
         rec[21] = (uint8_t) best;
@@ -752,7 +891,13 @@ std::vector<std::string> ModernProstModel::getGpuDevices() {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            devices.push_back(ggml_backend_dev_name(dev));
+            std::string name = ggml_backend_dev_name(dev);
+            std::string desc = ggml_backend_dev_description(dev);
+            // ignore Metal in CI
+            if (isMetalDevice(name) && desc.find("Paravirtual") != std::string::npos) {
+                continue;
+            }
+            devices.push_back(name);
         }
     }
     return devices;
