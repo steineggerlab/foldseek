@@ -475,7 +475,7 @@ LocalParameters::LocalParameters() :
     prostt5SplitLength = 1024;
     prostt5Model = "";
     modernprostModel = "";
-    modernprostBatch = 8;
+    modernprostBatch = 32;
     saveResIndex = false;
 
     // search parameter

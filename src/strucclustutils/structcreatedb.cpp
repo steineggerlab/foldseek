@@ -560,13 +560,39 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
             Debug(Debug::ERROR) << "Could not find ModernProst model " << par.modernprostModel << "\n";
             return EXIT_FAILURE;
         }
+        const bool gpuWasSet = par.PARAM_GPU.wasSet;
         int mpStatus = createSequenceDb(par, argc, argv, command, &par.PARAM_MODERNPROST_MODEL);
         if (mpStatus != EXIT_SUCCESS) {
             return mpStatus;
         }
 
+        std::vector<std::string> devices;
+        std::vector<std::string> gpuDevices = ModernProstModel::getGpuDevices();
+        if (par.gpu == 1) {
+            for (size_t i = 0; i < gpuDevices.size(); i++) {
+                if (gpuDevices[i].find("CUDA") != std::string::npos ||
+                    gpuDevices[i].find("ROCm") != std::string::npos ||
+                    ModernProstModel::isMetalDevice(gpuDevices[i])) {
+                    devices.push_back(gpuDevices[i]);
+                }
+            }
+            if (devices.empty()) {
+                Debug(Debug::ERROR) << "No GPU devices found\n";
+                return EXIT_FAILURE;
+            }
+        } else if (!gpuWasSet) {
+            for (size_t i = 0; i < gpuDevices.size(); i++) {
+                if (ModernProstModel::isMetalDevice(gpuDevices[i])) {
+                    par.gpu = 1;
+                    devices.push_back(gpuDevices[i]);
+                    break;
+                }
+            }
+        }
+        const int mpThreads = par.gpu == 1 ? (int) devices.size() : par.threads;
+
         DBReader<unsigned int> reader(outputName.c_str(), (outputName + ".index").c_str(),
-                                      par.threads, DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
+                                      mpThreads, DBReader<unsigned int>::USE_INDEX | DBReader<unsigned int>::USE_DATA);
         reader.open(DBReader<unsigned int>::NOSORT);
         reader.readMmapedDataInMemory();
 
@@ -601,33 +627,23 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
         const std::string ss12Db  = outputName + "_ss12";
         const std::string aaTmp   = outputName + "_aaprof";
         const int profType = Parameters::DBTYPE_HMM_PROFILE;
-        std::vector<std::string> devices;
-        if (par.gpu == 1) {
-            std::vector<std::string> gpuDevices = ModernProstModel::getGpuDevices();
-            for (size_t i = 0; i < gpuDevices.size(); i++) {
-                if (gpuDevices[i].find("CUDA") != std::string::npos || gpuDevices[i].find("ROCm") != std::string::npos) {
-                    devices.push_back(gpuDevices[i]);
-                }
-            }
-            if (devices.empty()) {
-                Debug(Debug::ERROR) << "No GPU devices found\n";
-                reader.close();
-                return EXIT_FAILURE;
-            }
-        }
         std::unique_ptr<ModernProstModel> cpuModel;
         if (par.gpu != 1) {
-            cpuModel.reset(new ModernProstModel(par.modernprostModel, "cpu"));
+            cpuModel.reset(new ModernProstModel(par.modernprostModel, "cpu", par.verbosity > 3));
+        } else {
+            for (size_t i = 0; i < devices.size(); ++i) {
+                Debug(Debug::INFO) << devices[i] << "\n";
+            }
         }
         {
-            DBWriter wSs  (ssDb.c_str(),   (ssDb   + ".index").c_str(), par.threads, par.compressed, profType);
-            DBWriter wSs12(ss12Db.c_str(), (ss12Db + ".index").c_str(), par.threads, par.compressed, profType);
-            DBWriter wAA  (aaTmp.c_str(),  (aaTmp  + ".index").c_str(), par.threads, par.compressed, profType);
+            DBWriter wSs  (ssDb.c_str(),   (ssDb   + ".index").c_str(), mpThreads, par.compressed, profType);
+            DBWriter wSs12(ss12Db.c_str(), (ss12Db + ".index").c_str(), mpThreads, par.compressed, profType);
+            DBWriter wAA  (aaTmp.c_str(),  (aaTmp  + ".index").c_str(), mpThreads, par.compressed, profType);
             wSs.open(); wSs12.open(); wAA.open();
             Debug::Progress progress(reader.getSize());
-            const int mpThreads = par.gpu == 1 ? (int) devices.size() : par.threads;
             // blocks small enough that every worker (thread or GPU) gets one; large DBs keep the capped block size
-            const size_t blockCap = par.gpu == 1 ? (size_t) 32768 : (size_t) std::max(1, par.modernprostBatch) * 8;
+            const int cpuBatch = par.PARAM_MODERNPROST_BATCH.wasSet ? std::max(1, par.modernprostBatch) : 1;
+            const size_t blockCap = par.gpu == 1 ? (size_t) 32768 : (size_t) std::max(64, cpuBatch * 8);
             const size_t blockSize = std::max((size_t) 1, std::min(blockCap, (reader.getSize() + mpThreads - 1) / std::max(1, mpThreads)));
 #pragma omp parallel num_threads(mpThreads)
             {
@@ -637,7 +653,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
 #endif
                 std::unique_ptr<ModernProstModel> gpuModel;
                 if (par.gpu == 1) {
-                    gpuModel.reset(new ModernProstModel(par.modernprostModel, devices[thread_idx]));
+                    gpuModel.reset(new ModernProstModel(par.modernprostModel, devices[thread_idx], par.verbosity > 3));
                 }
                 ModernProst context(par.gpu == 1 ? *gpuModel : *cpuModel, 1);
                 context.set_cache_budget(par.gpu == 1 ? ((size_t) 8 << 30) : ((size_t) 1 << 30));
@@ -646,7 +662,11 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
                 std::vector<unsigned int> blkKey;
                 std::vector<std::vector<uint8_t>> blk3, blk12;
                 ModernProstBatchPolicy pol;
-                pol.batch_size = std::max(1, par.modernprostBatch);
+                pol.batch_size = par.gpu == 1 ? std::max(1, par.modernprostBatch) : cpuBatch;
+                const uint32_t embd = (par.gpu == 1 ? *gpuModel : *cpuModel).hp.n_embd;
+                if (embd > 448) {
+                    pol.max_residues = std::max(pol.chunk_len, (int) ((int64_t) pol.max_residues * 448 / embd));
+                }
 #pragma omp for schedule(dynamic, 1)
                 for (size_t base = 0; base < reader.getSize(); base += blockSize) {
                     const size_t hi = std::min(base + blockSize, reader.getSize());
@@ -775,7 +795,8 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
         }
 
         bool useForkRunner = FORK_RUNNER && par.gpu == 0;
-        DBReader<unsigned int> reader(outputName.c_str(), (outputName+".index").c_str(), par.threads, DBReader<unsigned int>::USE_INDEX|DBReader<unsigned int>::USE_DATA);
+        const int ptThreads = par.gpu == 1 ? (int) devices.size() : par.threads;
+        DBReader<unsigned int> reader(outputName.c_str(), (outputName+".index").c_str(), ptThreads, DBReader<unsigned int>::USE_INDEX|DBReader<unsigned int>::USE_DATA);
         reader.open(useForkRunner ? DBReader<unsigned int>::SORT_BY_LENGTH : DBReader<unsigned int>::LINEAR_ACCCESS);
 
         unsigned const int MIN_SPLIT_LENGTH = 2;
@@ -784,7 +805,7 @@ int structcreatedb(int argc, const char **argv, const Command& command) {
         if (useForkRunner) {
             prostt5Forking(modelWeights, par.prostt5SplitLength, MIN_SPLIT_LENGTH, reader, ssDb, ssIndex, par.threads, par.compressed);
         } else {
-            DBWriter writer(ssDb.c_str(), ssIndex.c_str(), par.threads, par.compressed, reader.getDbtype());
+            DBWriter writer(ssDb.c_str(), ssIndex.c_str(), ptThreads, par.compressed, reader.getDbtype());
             writer.open();
 
             Debug::Progress progress(reader.getSize());
