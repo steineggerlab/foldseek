@@ -63,6 +63,7 @@ public:
     size_t map_size = 0;
     bool gpu = false;
     bool act16 = false;
+    bool mask_1d = false;
 };
 
 struct ModernProstBatchPolicy {
@@ -107,7 +108,7 @@ private:
         std::vector<std::vector<int32_t>> ids;
         int n = 0, B = 0;
         Cached * c = nullptr;
-        std::vector<int32_t> tok, pos, lens;
+        std::vector<int32_t> tok, pos;
         std::vector<uint16_t> m16f, m16s;
         std::vector<float>    m32f, m32s;
     };
@@ -123,9 +124,6 @@ private:
     int n_threads = 1;
     ggml_backend_t backend = nullptr;
     bool own_backend = false;
-    using FillMasksFn = bool (*)(ggml_backend_t, ggml_tensor *, ggml_tensor *,
-                                 const int32_t *, int32_t, int32_t, int32_t);
-    FillMasksFn fill_masks_fn = nullptr;
     std::map<std::tuple<int,int,int>, Cached> cache;
     size_t cache_budget = SIZE_MAX;
 };

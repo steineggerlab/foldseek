@@ -51,12 +51,18 @@ static ggml_tensor * mp_mul_mat(ggml_context * ctx, ggml_tensor * a, ggml_tensor
     return r;
 }
 
-static bool backend_supports_f16_act(ggml_backend_t backend, ggml_tensor * w) {
-    ggml_context * pctx = ggml_init({ ggml_tensor_overhead() * 5, nullptr, true });
+static bool backend_supports_f16_act(ggml_backend_t backend, ggml_tensor * w, int64_t hd, bool & mask_1d_out) {
+    mask_1d_out = false;
+    ggml_context * pctx = ggml_init({ ggml_tensor_overhead() * 10, nullptr, true });
     ggml_tensor * x   = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, w->ne[0], 16);
     ggml_tensor * mm  = mp_mul_mat(pctx, w, x, true);
     ggml_tensor * add = ggml_add(pctx, mm, ggml_new_tensor_1d(pctx, GGML_TYPE_F32, w->ne[1]));
     const bool ok = ggml_backend_supports_op(backend, mm) && ggml_backend_supports_op(backend, add);
+    if (ok && (hd == 32 || hd == 64)) {
+        ggml_tensor * tq = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, hd, 32, 1, 1);
+        ggml_tensor * tm = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 32, 1, 1, 1);
+        mask_1d_out = ggml_backend_supports_op(backend, ggml_flash_attn_ext(pctx, tq, tq, tq, tm, 1.0f, 0.0f, 0.0f));
+    }
     ggml_free(pctx);
     return ok;
 }
@@ -417,7 +423,7 @@ ModernProstModel::ModernProstModel(const std::string & gguf_path, const std::str
     }
     if (gpu && !layers.empty()) {
         ggml_tensor * w0 = layers[0].qkv.linear_up ? layers[0].qkv.linear_up : layers[0].qkv.linear;
-        act16 = backend_supports_f16_act(backend, w0);
+        act16 = backend_supports_f16_act(backend, w0, (int64_t) hp.head_dim, mask_1d);
     }
 }
 
@@ -436,11 +442,6 @@ ModernProst::ModernProst(ModernProstModel & m, int threads) : model(m), n_thread
         own_backend = true;
     } else {
         backend = model.backend;
-    }
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    if (dev != nullptr) {
-        fill_masks_fn = (FillMasksFn) ggml_backend_reg_get_proc_address(
-            ggml_backend_dev_backend_reg(dev), "ggml_backend_fill_seq_masks_f16_async");
     }
 }
 
@@ -496,10 +497,17 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
     const bool act16 = model.act16 && use_flash;
     const ggml_type mtype = use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
     c.mask_f16 = use_flash;
-    c.mask_full = ggml_new_tensor_4d(ctx, mtype, n_tokens, n_tokens, 1, n_seq);
-    ggml_set_input(c.mask_full);
-    c.mask_slide = ggml_new_tensor_4d(ctx, mtype, n_tokens, n_tokens, 1, n_seq);
-    ggml_set_input(c.mask_slide);
+    const bool use_mask_1d = act16 && model.mask_1d && hp.sliding_window > 0;
+    if (use_mask_1d) {
+        c.mask_full = ggml_new_tensor_4d(ctx, mtype, n_tokens, 1, 1, n_seq);
+        ggml_set_input(c.mask_full);
+        c.mask_slide = nullptr;
+    } else {
+        c.mask_full = ggml_new_tensor_4d(ctx, mtype, n_tokens, n_tokens, 1, n_seq);
+        ggml_set_input(c.mask_full);
+        c.mask_slide = ggml_new_tensor_4d(ctx, mtype, n_tokens, n_tokens, 1, n_seq);
+        ggml_set_input(c.mask_slide);
+    }
 
     ggml_tensor * cur = ggml_get_rows(ctx, model.tok_embd, c.inp_tokens);
     cur = layer_norm(ctx, cur, model.embd_norm, hp.eps);
@@ -522,13 +530,18 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
             const size_t es = ggml_element_size(qkv);
             ggml_tensor * qk = ggml_view_3d(ctx, qkv, head_dim, 2 * n_head, n_tot,
                                             head_dim * es, qkv->nb[1], 0);
-            qk = ggml_rope_ext(ctx, qk, c.inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
-                               0, theta, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            if (act16) {
+                qk = ggml_rope_ext_inplace(ctx, qk, c.inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                                           0, theta, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            } else {
+                qk = ggml_rope_ext(ctx, qk, c.inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                                   0, theta, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            }
             const size_t qes = ggml_element_size(qk);
             q = ggml_view_4d(ctx, qk, head_dim, n_head, n_tokens, n_seq,
-                             head_dim * qes, qk->nb[1] * 2 * n_head, qk->nb[1] * 2 * n_head * n_tokens, 0);
+                             head_dim * qes, qk->nb[2], qk->nb[2] * n_tokens, 0);
             k = ggml_view_4d(ctx, qk, head_dim, n_head, n_tokens, n_seq,
-                             head_dim * qes, qk->nb[1] * 2 * n_head, qk->nb[1] * 2 * n_head * n_tokens,
+                             head_dim * qes, qk->nb[2], qk->nb[2] * n_tokens,
                              (size_t) n_head * head_dim * qes);
             v = ggml_view_4d(ctx, qkv, head_dim, n_head, n_tokens, n_seq,
                              head_dim * es, qkv->nb[1], qkv->nb[1] * n_tokens, 2ull * n_embd * es);
@@ -545,7 +558,7 @@ ggml_cgraph * ModernProst::build_graph(ModernProst::Cached & c, int n_tokens, in
         }
 
         ggml_tensor * kqv;
-        ggml_tensor * mask = sliding ? c.mask_slide : c.mask_full;
+        ggml_tensor * mask = (sliding && c.mask_slide) ? c.mask_slide : c.mask_full;
         if (use_flash) {
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
             ggml_tensor * kp = ggml_permute(ctx, k, 0, 2, 1, 3);
@@ -692,9 +705,7 @@ bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int 
     const size_t tot = (size_t) n * B;
     st.tok.assign(tot, 0);
     st.pos.resize(tot);
-    st.lens.resize(B);
     for (int b = 0; b < B; ++b) {
-        st.lens[b] = (int32_t) st.ids[b].size();
         for (int i = 0; i < n; ++i) {
             const size_t o = (size_t) b * n + i;
             st.tok[o] = i < (int) st.ids[b].size() ? st.ids[b][i] : 0;
@@ -702,7 +713,16 @@ bool ModernProst::stage(const std::vector<std::string> & seqs, Staged & st, int 
         }
     }
 
-    if (st.c->mask_f16 && fill_masks_fn != nullptr) {
+    if (st.c->mask_f16 && st.c->mask_slide == nullptr) {
+        st.m16f.resize(tot);
+        const uint16_t zero = (uint16_t) ggml_fp32_to_fp16(0.0f);
+        const uint16_t ninf = (uint16_t) ggml_fp32_to_fp16(-INFINITY);
+        for (int b = 0; b < B; ++b) {
+            const int L = (int) st.ids[b].size();
+            uint16_t * row = st.m16f.data() + (size_t) b * n;
+            std::fill(row, row + L, zero);
+            std::fill(row + L, row + n, ninf);
+        }
         return true;
     }
 
@@ -737,9 +757,9 @@ bool ModernProst::upload(Staged & st) {
     Cached * c = st.c;
     ggml_backend_tensor_set_async(backend, c->inp_tokens, st.tok.data(), 0, st.tok.size() * sizeof(int32_t));
     ggml_backend_tensor_set_async(backend, c->inp_pos,    st.pos.data(), 0, st.pos.size() * sizeof(int32_t));
-    if (c->mask_f16 && fill_masks_fn != nullptr) {
-        return fill_masks_fn(
-            backend, c->mask_full, c->mask_slide, st.lens.data(), st.n, st.B, (int32_t) model.hp.sliding_window);
+    if (c->mask_f16 && c->mask_slide == nullptr) {
+        ggml_backend_tensor_set_async(backend, c->mask_full, st.m16f.data(), 0, st.m16f.size() * sizeof(uint16_t));
+        return true;
     }
     if (c->mask_f16) {
         ggml_backend_tensor_set_async(backend, c->mask_full,  st.m16f.data(), 0, st.m16f.size() * sizeof(uint16_t));
