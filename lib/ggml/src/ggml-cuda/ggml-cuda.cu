@@ -3664,26 +3664,37 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
 #if !defined(GGML_USE_MUSA)
-    // Fused 5-op NoBLE middle block: cos(M @ cos(h + phi1) + phi2) for R=64 F16
-    if (node->op == GGML_OP_ADD && ggml_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_COS, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_COS })) {
-        const ggml_tensor * add1 = cgraph->nodes[i + 0], * cos1 = cgraph->nodes[i + 1], * mm = cgraph->nodes[i + 2], * add2 = cgraph->nodes[i + 3];
-        ggml_tensor * cos2 = cgraph->nodes[i + 4];
-        const ggml_tensor * h = add1->src[0], * phi1 = add1->src[1], * M = mm->src[0], * phi2 = add2->src[1];
+    // Fused 7-op NoBLE branch + concat: MUL_MAT(W_down, x) -> ADD(phi1) -> COS -> MUL_MAT(M) -> ADD(phi2) -> COS -> CONCAT(x, cos2, dim=0)
+    if (node->op == GGML_OP_MUL_MAT && ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_COS, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_COS, GGML_OP_CONCAT }, { i + 6 })) {
+        const ggml_tensor * mm0  = node;
+        const ggml_tensor * add1 = cgraph->nodes[i + 1], * cos1 = cgraph->nodes[i + 2];
+        const ggml_tensor * mm1  = cgraph->nodes[i + 3], * add2 = cgraph->nodes[i + 4];
+        const ggml_tensor * cos2 = cgraph->nodes[i + 5];
+        ggml_tensor * cat = cgraph->nodes[i + 6];
+        const ggml_tensor * W_down = mm0->src[0], * x = mm0->src[1];
+        const ggml_tensor * phi1 = add1->src[1], * M = mm1->src[0], * phi2 = add2->src[1];
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-        if ((turing_mma_available(cc) || amd_wmma_available(cc)) && ggml_nrows(h) > 0 &&
-                add1->view_src == nullptr && cos1->view_src == nullptr && mm->view_src == nullptr && add2->view_src == nullptr &&
-                cos1->src[0] == add1 && mm->src[1] == cos1 && add2->src[0] == mm && cos2->src[0] == add2 &&
-                h->type == GGML_TYPE_F16 && add1->type == GGML_TYPE_F16 && cos1->type == GGML_TYPE_F16 &&
-                M->type == GGML_TYPE_F16 && mm->type == GGML_TYPE_F16 && add2->type == GGML_TYPE_F16 && cos2->type == GGML_TYPE_F16 &&
-                phi1->type == GGML_TYPE_F32 && phi2->type == GGML_TYPE_F32 &&
-                h->ne[0] == 64 && M->ne[0] == 64 && M->ne[1] == 64 && M->ne[2] == 1 && M->ne[3] == 1 &&
-                phi1->ne[0] == 64 && ggml_nelements(phi1) == 64 && phi2->ne[0] == 64 && ggml_nelements(phi2) == 64 &&
-                ggml_is_contiguous(h) && ggml_is_contiguous(M) && ggml_is_contiguous(phi1) && ggml_is_contiguous(phi2) && ggml_is_contiguous(cos2) &&
-                (((uintptr_t) h->data | (uintptr_t) M->data | (uintptr_t) cos2->data) & 15) == 0 &&
-                (cos2->data == h->data || !ranges_overlap(cos2, h)) &&
-                !ranges_overlap(cos2, M) && !ranges_overlap(cos2, phi1) && !ranges_overlap(cos2, phi2)) {
-            ggml_cuda_op_add_cos_mm_add_cos(*cuda_ctx, h, phi1, M, phi2, cos2);
-            return 4;
+        const int out_idx = i + 6;
+        const bool chain_ok = add1->src[0] == mm0 && cos1->src[0] == add1 && mm1->src[1] == cos1 &&
+                              add2->src[0] == mm1 && cos2->src[0] == add2 &&
+                              cat->src[0] == x && cat->src[1] == cos2 && ggml_get_op_params_i32(cat, 0) == 0;
+        const bool type_ok  = W_down->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F16 &&
+                              mm0->type == GGML_TYPE_F16 && add1->type == GGML_TYPE_F16 &&
+                              M->type == GGML_TYPE_F16 && mm1->type == GGML_TYPE_F16 &&
+                              phi1->type == GGML_TYPE_F32 && phi2->type == GGML_TYPE_F32;
+        const bool shape_ok = W_down->ne[1] == 64 && W_down->ne[2] == 1 && W_down->ne[3] == 1 &&
+                              x->ne[0] > 0 && (x->ne[0] & 63) == 0 &&
+                              M->ne[1] == 64 && M->ne[2] == 1 && M->ne[3] == 1 &&
+                              phi1->ne[0] == 64 && ggml_nelements(phi1) == 64 &&
+                              phi2->ne[0] == 64 && ggml_nelements(phi2) == 64;
+        const bool mem_ok   = ggml_is_contiguous(W_down) && ggml_is_contiguous(x) && ggml_is_contiguous(M) &&
+                              ggml_is_contiguous(phi1) && ggml_is_contiguous(phi2) && ggml_is_contiguous(cat) &&
+                              (((uintptr_t) W_down->data | (uintptr_t) x->data | (uintptr_t) M->data | (uintptr_t) cat->data) & 15) == 0 &&
+                              ggml_cuda_check_fusion_memory_ranges(cgraph, i, 7, &out_idx, 1);
+        if ((turing_mma_available(cc) || amd_wmma_available(cc)) && chain_ok && type_ok && shape_ok && mem_ok) {
+            ggml_cuda_op_noble_wdown_cos_mm_cos_cat(*cuda_ctx, W_down, x, phi1, M, phi2, cat);
+            return 6;
         }
     }
 #endif
@@ -5892,57 +5903,6 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-static __global__ void ggml_cuda_fill_seq_masks_f16_kernel(
-        half * __restrict__ mask_full,
-        half * __restrict__ mask_slide,
-        const int32_t * __restrict__ d_lens,
-        const int32_t n_tokens,
-        const int32_t w) {
-    const int32_t b  = blockIdx.y;
-    const int32_t i  = blockIdx.x;
-    const int32_t L  = d_lens[b];
-    const int32_t lo = max(0, i - w);
-    const int32_t hi = min(L - 1, i + w);
-    const size_t row_off = (size_t(b) * n_tokens + i) * n_tokens;
-    const half zero_h = __float2half(0.0f);
-    const half ninf_h = __float2half(-INFINITY);
-    if ((n_tokens & 1) == 0) {
-        half2 * mf2 = reinterpret_cast<half2 *>(mask_full  + row_off);
-        half2 * ms2 = reinterpret_cast<half2 *>(mask_slide + row_off);
-        const int32_t n2 = n_tokens >> 1;
-        for (int32_t j2 = threadIdx.x; j2 < n2; j2 += blockDim.x) {
-            const int32_t k0 = j2 << 1;
-            const int32_t k1 = k0 + 1;
-            mf2[j2] = __halves2half2((k0 < L || k0 == i) ? zero_h : ninf_h, (k1 < L || k1 == i) ? zero_h : ninf_h);
-            ms2[j2] = __halves2half2(((k0 >= lo && k0 <= hi) || k0 == i) ? zero_h : ninf_h,
-                                     ((k1 >= lo && k1 <= hi) || k1 == i) ? zero_h : ninf_h);
-        }
-    } else {
-        for (int32_t k = threadIdx.x; k < n_tokens; k += blockDim.x) {
-            mask_full [row_off + k] = (k < L || k == i) ? zero_h : ninf_h;
-            mask_slide[row_off + k] = ((k >= lo && k <= hi) || k == i) ? zero_h : ninf_h;
-        }
-    }
-}
-
-static bool ggml_backend_cuda_fill_seq_masks_f16_async(
-        ggml_backend_t backend, struct ggml_tensor * mask_full, struct ggml_tensor * mask_slide,
-        const int32_t * host_seq_lens, int32_t n_tokens, int32_t n_seq, int32_t sliding_window) {
-    if (!ggml_backend_is_cuda(backend) || !mask_full || !mask_slide || !host_seq_lens ||
-        mask_full->type != GGML_TYPE_F16 || mask_slide->type != GGML_TYPE_F16) {
-        return false;
-    }
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(cuda_ctx->device);
-    cudaStream_t stream = cuda_ctx->stream();
-    ggml_cuda_pool_alloc<int32_t> d_lens(cuda_ctx->pool(), n_seq);
-    CUDA_CHECK(cudaMemcpyAsync(d_lens.ptr, host_seq_lens, size_t(n_seq) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    ggml_cuda_fill_seq_masks_f16_kernel<<<dim3(n_tokens, n_seq, 1), n_tokens <= 256 ? 128 : 256, 0, stream>>>(
-        (half *) mask_full->data, (half *) mask_slide->data, d_lens.ptr, n_tokens, sliding_window);
-    CUDA_CHECK(cudaGetLastError());
-    return true;
-}
-
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5962,9 +5922,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
-    }
-    if (strcmp(name, "ggml_backend_fill_seq_masks_f16_async") == 0) {
-        return (void *)ggml_backend_cuda_fill_seq_masks_f16_async;
     }
     return nullptr;
 }

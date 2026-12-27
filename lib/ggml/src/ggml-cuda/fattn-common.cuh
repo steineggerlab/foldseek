@@ -800,11 +800,12 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         max_val = max_val_new;
     }
 
-    // Write back final result:
+    // Write back final result (guard rowsum == 0 for padded queries with empty sliding window):
+    const float out_val = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
     if (io_f16) {
-        *dst_h = __float2half(dst_val / rowsum);
+        *dst_h = __float2half(out_val);
     } else {
-        *dst = dst_val / rowsum;
+        *dst = out_val;
     }
 }
 
@@ -917,11 +918,12 @@ static __global__ void flash_attn_stream_k_fixup_general(
         kbc_stop = kbc;
     }
 
-    // Write back final result:
+    // Write back final result (guard rowsum == 0 for padded queries with empty sliding window):
+    const float out_val = rowsum > 0.0f ? dst_val / rowsum : 0.0f;
     if (io_f16) {
-        *dst_h = __float2half(dst_val / rowsum);
+        *dst_h = __float2half(out_val);
     } else {
-        *dst = dst_val / rowsum;
+        *dst = out_val;
     }
 }
 
@@ -1123,7 +1125,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths. Skip when analytical sliding_window bounds are active.
-    if (!use_sparse && sliding_window <= 0 && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!use_sparse && sliding_window <= 0 && mask && mask->ne[1] > 1 && mask->ne[1] % ncols1 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1162,7 +1164,7 @@ void launch_fattn(
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks);
+        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks) && !(ntiles_dst >= 2 * max_blocks && (ntiles_KV <= 4 || sliding_window > 0));
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
