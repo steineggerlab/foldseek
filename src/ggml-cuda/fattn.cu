@@ -169,7 +169,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
-        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2 && !(dst->src[3] && dst->src[3]->ne[1] == 1 && Q->ne[1] > 1)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2>(ctx, dst);
             return;
         }
@@ -663,6 +663,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const bool io_f16 = Q->type == GGML_TYPE_F16 || KQV->type == GGML_TYPE_F16;
+    if (mask && mask->ne[1] == 1 && Q->ne[1] > 1) {
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (!io_f16 || Q->type != GGML_TYPE_F16 || KQV->type != GGML_TYPE_F16 ||
+                (Q->ne[0] != 32 && Q->ne[0] != 64) || Q->ne[0] != V->ne[0] ||
+                Q->ne[2] != K->ne[2] || logit_softcap != 0.0f ||
+                Q->nb[1] % sizeof(half2) != 0 || Q->nb[2] % sizeof(half2) != 0 || Q->nb[3] % sizeof(half2) != 0 ||
+                !(turing_mma_available(cc) || amd_wmma_available(cc))) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
     if (io_f16) {
         if (Q->type != GGML_TYPE_F16 || KQV->type != GGML_TYPE_F16 ||
                 Q->nb[1] % sizeof(half2) != 0 || Q->nb[2] % sizeof(half2) != 0 || Q->nb[3] % sizeof(half2) != 0) {

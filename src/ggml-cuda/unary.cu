@@ -747,10 +747,37 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
 }
 
 #if !defined(GGML_USE_MUSA)
-// Fused 5-op NoBLE middle block (R=64, N_TILE=32, 2 warps/block, 13.5 KB smem): dst = cos(M @ cos(h + phi1) + phi2)
-static __global__ void __launch_bounds__(64, 4) add_cos_mm64_add_cos_f16_kernel(
-        const half * h, const float * __restrict__ phi1, const half * __restrict__ M,
-        const float * __restrict__ phi2, half * dst, const int64_t N) {
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+template <typename T_C>
+static __device__ __forceinline__ void noble_mma_64(
+        T_C (&acc)[2], const half (*H_s)[72], const half (*M_s)[72], const int w_tok, const int w_col) {
+    using namespace ggml_cuda_mma;
+    using T_AB = tile<16, 8, half2, get_input_data_layout()>;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        T_AB a_frag;
+        load_ldmatrix(a_frag, (const half2 *) &H_s[w_tok * 16][k * 16], 36);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            T_AB b_frag;
+            load_ldmatrix(b_frag, (const half2 *) &M_s[(w_col + j) * 16][k * 16], 36);
+#if defined(AMD_WMMA_AVAILABLE)
+            mma(acc[j], b_frag, a_frag);
+#else
+            mma(acc[j], a_frag, b_frag);
+#endif
+        }
+    }
+}
+#endif
+
+// Fused 7-op NoBLE branch + concat (R=64, D%64==0, N_TILE=32, 4 warps/block):
+// dst = [x, cos(M @ cos(W_down @ x + phi1) + phi2)] — streams x once, zero intermediate h HBM traffic.
+static __global__ void __launch_bounds__(128, 4) noble_wdown_cos_mm64_cos_cat_f16_kernel(
+        const half * __restrict__ W_down, const half * __restrict__ x,
+        const float * __restrict__ phi1, const half * __restrict__ M,
+        const float * __restrict__ phi2, half * __restrict__ dst,
+        const int64_t N, const int64_t D) {
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     using namespace ggml_cuda_mma;
     ggml_cuda_pdl_lc();
@@ -760,65 +787,64 @@ static __global__ void __launch_bounds__(64, 4) add_cos_mm64_add_cos_f16_kernel(
     } smem;
 
     const int warp_id = threadIdx.y, tid = warp_id * 32 + threadIdx.x;
-    const int64_t tok0 = (int64_t)blockIdx.x * 32;
+    const int64_t tok0 = (int64_t) blockIdx.x * 32;
+    const int64_t stride = D + 64;
+    const int w_tok = warp_id >> 1, w_col = (warp_id & 1) * 2;
+    using T_C = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;
+    T_C h_frag[2];
+
     ggml_cuda_pdl_sync();
 
+    for (int64_t k0 = 0; k0 < D; k0 += 64) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int idx8 = tid + i * 64;
+        for (int i = 0; i < 4; ++i) {
+            const int idx8 = tid + i * 128, r = idx8 >> 3, c8 = idx8 & 7;
+            ((uint4 *) &smem.in.M[r][c8 * 8])[0] = ((const uint4 *) (W_down + (int64_t) r * D + k0))[c8];
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx8 = tid + i * 128, lt = idx8 >> 3, c8 = idx8 & 7;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (tok0 + lt < N) {
+                v = ((const uint4 *) (x + (tok0 + lt) * D + k0))[c8];
+                ((uint4 *) (dst + (tok0 + lt) * stride + k0))[c8] = v;
+            }
+            ((uint4 *) &smem.in.H[lt][c8 * 8])[0] = v;
+        }
+        __syncthreads();
+        noble_mma_64(h_frag, smem.in.H, smem.in.M, w_tok, w_col);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx8 = tid + i * 128;
         ((uint4 *) &smem.in.M[idx8 >> 3][(idx8 & 7) * 8])[0] = ((const uint4 *) M)[idx8];
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx8 = tid + i * 64, lt = idx8 >> 3, c8 = idx8 & 7, c0 = c8 * 8;
-        uint4 out = make_uint4(0, 0, 0, 0);
-        if (tok0 + lt < N) {
-            const uint4 v = ((const uint4 *) (h + (tok0 + lt) * 64))[c8];
-            const half2 * vh = (const half2 *) &v;
-            half2 * oh = (half2 *) &out;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 f = __half22float2(vh[j]);
-                oh[j] = __float22half2_rn(make_float2(
-                    cosf(f.x + __ldg(&phi1[c0 + 2 * j])),
-                    cosf(f.y + __ldg(&phi1[c0 + 2 * j + 1]))));
-            }
-        }
-        ((uint4 *) &smem.in.H[lt][c0])[0] = out;
-    }
-    __syncthreads();
-
-    using T_AB = tile<16, 8, half2, get_input_data_layout()>;
-    using T_C  = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;
-    T_C c_frag[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        T_AB a_frag;
-        load_ldmatrix(a_frag, (const half2 *) &smem.in.H[warp_id * 16][k * 16], 36);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            T_AB b_frag;
-            load_ldmatrix(b_frag, (const half2 *) &smem.in.M[j * 16][k * 16], 36);
-#if defined(AMD_WMMA_AVAILABLE)
-            mma(c_frag[j], b_frag, a_frag);
-#else
-            mma(c_frag[j], a_frag, b_frag);
-#endif
-        }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < 2; ++j) {
 #pragma unroll
         for (int l = 0; l < T_C::ne; ++l) {
-            smem.O[warp_id * 16 + T_C::get_i(l)][j * 16 + T_C::get_j(l)] = c_frag[j].x[l];
+            const int r = w_tok * 16 + T_C::get_i(l), c = (w_col + j) * 16 + T_C::get_j(l);
+            smem.in.H[r][c] = __float2half_rn(cosf(__half2float(__float2half_rn(h_frag[j].x[l])) + __ldg(&phi1[c])));
         }
     }
     __syncthreads();
 
+    T_C c_frag[2];
+    noble_mma_64(c_frag, smem.in.H, smem.in.M, w_tok, w_col);
+    __syncthreads();
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx8 = tid + i * 64, lt = idx8 >> 3, c8 = idx8 & 7, c0 = c8 * 8;
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+        for (int l = 0; l < T_C::ne; ++l) {
+            smem.O[w_tok * 16 + T_C::get_i(l)][(w_col + j) * 16 + T_C::get_j(l)] = c_frag[j].x[l];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int idx8 = tid + i * 128, lt = idx8 >> 3, c8 = idx8 & 7, c0 = c8 * 8;
         if (tok0 + lt < N) {
             uint4 out;
             half2 * oh = (half2 *) &out;
@@ -828,26 +854,28 @@ static __global__ void __launch_bounds__(64, 4) add_cos_mm64_add_cos_f16_kernel(
                     cosf(smem.O[lt][c0 + 2 * j]     + __ldg(&phi2[c0 + 2 * j])),
                     cosf(smem.O[lt][c0 + 2 * j + 1] + __ldg(&phi2[c0 + 2 * j + 1]))));
             }
-            ((uint4 *) (dst + (tok0 + lt) * 64))[c8] = out;
+            ((uint4 *) (dst + (tok0 + lt) * stride + D))[c8] = out;
         }
     }
 #else
-    GGML_UNUSED_VARS(h, phi1, M, phi2, dst, N);
+    GGML_UNUSED_VARS(W_down, x, phi1, M, phi2, dst, N, D);
     NO_DEVICE_CODE;
 #endif
 }
 #endif
 
-void ggml_cuda_op_add_cos_mm_add_cos(ggml_backend_cuda_context & ctx,
-                                     const ggml_tensor * h, const ggml_tensor * phi1,
-                                     const ggml_tensor * M, const ggml_tensor * phi2, ggml_tensor * dst) {
+void ggml_cuda_op_noble_wdown_cos_mm_cos_cat(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * W_down, const ggml_tensor * x,
+        const ggml_tensor * phi1, const ggml_tensor * M, const ggml_tensor * phi2, ggml_tensor * dst) {
 #if !defined(GGML_USE_MUSA)
-    const int64_t N = ggml_nrows(h);
-    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3)((N + 31) / 32), dim3(32, 2, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(add_cos_mm64_add_cos_f16_kernel, lp,
-        (const half *) h->data, (const float *) phi1->data, (const half *) M->data, (const float *) phi2->data, (half *) dst->data, N);
+    const int64_t N = ggml_nrows(x), D = x->ne[0];
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params((dim3)((N + 31) / 32), dim3(32, 4, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(noble_wdown_cos_mm64_cos_cat_f16_kernel, lp,
+        (const half *) W_down->data, (const half *) x->data, (const float *) phi1->data,
+        (const half *) M->data, (const float *) phi2->data, (half *) dst->data, N, D);
 #else
-    GGML_UNUSED_VARS(ctx, h, phi1, M, phi2, dst);
-    GGML_ABORT("add_cos_mm_add_cos not supported on this backend");
+    GGML_UNUSED_VARS(ctx, W_down, x, phi1, M, phi2, dst);
+    GGML_ABORT("noble_wdown_cos_mm_cos_cat not supported on this backend");
 #endif
 }

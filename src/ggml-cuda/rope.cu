@@ -198,24 +198,22 @@ static __global__ void rope_neox(const T *            x,
 }
 
 template <bool forward, bool has_ff, typename T, typename D>
-static __global__ void rope_neox_small(const T * x, D * dst, const int ne00, const int ne01, const int ne02,
+static __global__ void rope_neox_small(const T * x, D * dst, const int ne01, const int ne02,
                                        const int s01, const int s02, const int s03,
-                                       const int s1, const int s2, const int s3, const int n_dims, const int nr,
-                                       const int32_t * pos, const float freq_scale, const float ext_factor,
+                                       const int s1, const int s2, const int s3, const int n_dims, const int n_tok,
+                                       const int32_t * __restrict__ pos, const float freq_scale, const float ext_factor,
                                        const float attn_factor, const rope_corr_dims corr_dims,
-                                       const float log2_theta_scale, const float * freq_factors) {
+                                       const float log2_theta_scale, const float * __restrict__ freq_factors) {
     ggml_cuda_pdl_lc();
-    const int ip      = threadIdx.x;
-    const int row_dst = blockIdx.x*blockDim.y + threadIdx.y;
-    if (2*ip >= n_dims || row_dst >= nr) {
+    const int ip  = threadIdx.x;
+    const int tok = blockIdx.x*blockDim.y + threadIdx.y;
+    if (2*ip >= n_dims || tok >= n_tok) {
         return;
     }
-    const uint32_t i3 = row_dst / (ne01 * ne02);
-    const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
-    const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
+    const uint32_t i3 = tok / ne02;
+    const uint32_t i2 = tok - i3 * ne02;
+    const int half_d = n_dims / 2;
 
-    const int64_t idst = ip + (int64_t)i1 * s1  + (int64_t)i2 * s2  + (int64_t)i3 * s3;
-    const int64_t ix   = ip + (int64_t)i1 * s01 + (int64_t)i2 * s02 + (int64_t)i3 * s03;
     ggml_cuda_pdl_sync();
 
     const int   iw          = 2*ip;
@@ -225,10 +223,16 @@ static __global__ void rope_neox_small(const T * x, D * dst, const int ne00, con
     float sin_theta;
     rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
 
-    const float x0 = x[ix];
-    const float x1 = x[ix + n_dims/2];
-    dst[idst]            = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
-    dst[idst + n_dims/2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
+    int64_t ix   = ip + (int64_t)i2 * s02 + (int64_t)i3 * s03;
+    int64_t idst = ip + (int64_t)i2 * s2  + (int64_t)i3 * s3;
+    for (int i1 = 0; i1 < ne01; ++i1) {
+        const float x0 = x[ix];
+        const float x1 = x[ix + half_d];
+        dst[idst]          = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
+        dst[idst + half_d] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
+        ix   += s01;
+        idst += s1;
+    }
 }
 
 template <bool forward, bool has_ff, typename T>
@@ -462,20 +466,21 @@ static void rope_neox_cuda(const T *            x,
     GGML_ASSERT(ne00 % 2 == 0);
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
-    if (ne00 <= 64 && n_dims == ne00 && n_offs == 0 && set_rows_stride == 0
+    const int n_tok = nr / ne01;
+    if (ne00 <= 64 && n_dims == ne00 && n_offs == 0 && set_rows_stride == 0 && n_tok >= 32
             && getenv("GGML_CUDA_ROPE_NO_SMALL") == nullptr) {
         const int npairs = ne00 / 2;
         const int rows   = CUDA_ROPE_BLOCK_SIZE / npairs;
         const dim3 sb_dims(npairs, rows, 1);
-        const dim3 sb_nums((nr + rows - 1) / rows, 1, 1);
-        const ggml_cuda_kernel_launch_params sp = {sb_nums, sb_dims, 0, stream};
         const float log2_theta_scale = log2f(theta_scale);
+        const dim3 sb_nums((n_tok + rows - 1) / rows, 1, 1);
+        const ggml_cuda_kernel_launch_params sp = {sb_nums, sb_dims, 0, stream};
         if (freq_factors == nullptr) {
-            ggml_cuda_kernel_launch(rope_neox_small<forward, false, T, D>, sp, x, dst, ne00, ne01, ne02, s01, s02, s03,
-                s1, s2, s3, n_dims, nr, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale, freq_factors);
+            ggml_cuda_kernel_launch(rope_neox_small<forward, false, T, D>, sp, x, dst, ne01, ne02, s01, s02, s03,
+                s1, s2, s3, n_dims, n_tok, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale, freq_factors);
         } else {
-            ggml_cuda_kernel_launch(rope_neox_small<forward, true, T, D>, sp, x, dst, ne00, ne01, ne02, s01, s02, s03,
-                s1, s2, s3, n_dims, nr, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale, freq_factors);
+            ggml_cuda_kernel_launch(rope_neox_small<forward, true, T, D>, sp, x, dst, ne01, ne02, s01, s02, s03,
+                s1, s2, s3, n_dims, n_tok, pos, freq_scale, ext_factor, attn_factor, corr_dims, log2_theta_scale, freq_factors);
         }
         return;
     }
