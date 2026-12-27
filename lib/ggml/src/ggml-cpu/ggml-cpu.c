@@ -43,7 +43,8 @@
 #include <omp.h>
 #endif
 
-#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
+/* Keep GGML_USE_LLAMAFILE on AArch64 SVE/i8mm for F16xF32 BLIS; sgemm.cpp gates other types. */
+#if 0 && (defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8))
 #undef GGML_USE_LLAMAFILE
 #endif
 

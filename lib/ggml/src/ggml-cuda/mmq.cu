@@ -9,8 +9,8 @@
 // the quantized matmul kernels are not compiled; ggml_cuda_should_use_mmq never selects them
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
-    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
-    GGML_ABORT("quantized matmul kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)");
+    GGML_UNUSED_VARS(ctx, src0, src1, ids);
+    if (dst != nullptr) { GGML_ABORT("quantized matmul kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
 }
 #else
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {

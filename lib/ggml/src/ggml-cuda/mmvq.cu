@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef GGML_CUDA_FORCE_CUBLAS
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
 // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
@@ -282,7 +283,12 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 }
 
 // Host function: returns the max batch size for the current arch+type at runtime.
+#endif // GGML_CUDA_FORCE_CUBLAS
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(type, cc);
+    return 0;
+#else
     // NVIDIA: Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         if (cc == GGML_CUDA_CC_VOLTA || cc >= GGML_CUDA_CC_ADA_LOVELACE) {
@@ -313,9 +319,14 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         }
     }
     return MMVQ_MAX_BATCH_SIZE;
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(type, cc, ne11);
+    return false;
+#endif // GGML_CUDA_FORCE_CUBLAS
     if (!ggml_is_quantized(type)) {
         return false;
     }
@@ -427,6 +438,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
 }
 
+#ifndef GGML_CUDA_FORCE_CUBLAS
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
@@ -1417,10 +1429,15 @@ static void mul_mat_vec_q_switch_type(
             break;
     }
 }
+#endif // GGML_CUDA_FORCE_CUBLAS
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, fusion);
+    if (dst != nullptr) { GGML_ABORT("mmvq kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
+#else
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -1533,6 +1550,7 @@ void ggml_cuda_mul_mat_vec_q(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 void ggml_cuda_op_mul_mat_vec_q(
@@ -1540,6 +1558,10 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(ctx, src0, src1, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i, row_low, row_high, src1_ncols, src1_padded_row_size, stream);
+    if (dst != nullptr) { GGML_ABORT("mmvq kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
+#else
 
     const int64_t ne00 = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
@@ -1564,4 +1586,5 @@ void ggml_cuda_op_mul_mat_vec_q(
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, stream);
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
+#endif // GGML_CUDA_FORCE_CUBLAS
 }

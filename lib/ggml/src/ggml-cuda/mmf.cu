@@ -11,6 +11,10 @@ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
 }
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(ctx, src0, src1, ids);
+    if (dst != nullptr) { GGML_ABORT("mmf kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
+#else
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
     GGML_ASSERT(         dst->type == GGML_TYPE_F32);
@@ -128,10 +132,15 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
     }
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,
         const size_t * src0_nb, const int src1_ncols, bool mul_mat_id) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(type, cc, warp_size, src0_ne, src0_nb, src1_ncols, mul_mat_id);
+    return false;
+#endif // GGML_CUDA_FORCE_CUBLAS
     if (ggml_is_quantized(type)) {
         return false;
     }

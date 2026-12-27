@@ -9,14 +9,14 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
             GGML_ASSERT(V->ne[0] == K->ne[0]);
             ggml_cuda_flash_attn_ext_tile_case< 32,  32>(ctx, dst);
         } break;
-#ifndef GGML_CUDA_FA_D32_ONLY
-        case  40: {
-            GGML_ASSERT(V->ne[0] == K->ne[0]);
-            ggml_cuda_flash_attn_ext_tile_case< 40,  40>(ctx, dst);
-        } break;
         case  64: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
             ggml_cuda_flash_attn_ext_tile_case< 64,  64>(ctx, dst);
+        } break;
+#ifndef GGML_CUDA_FA_D32_D64_ONLY
+        case  40: {
+            GGML_ASSERT(V->ne[0] == K->ne[0]);
+            ggml_cuda_flash_attn_ext_tile_case< 40,  40>(ctx, dst);
         } break;
         case  72: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
@@ -58,7 +58,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
             GGML_ASSERT(V->ne[0] == 512);
             ggml_cuda_flash_attn_ext_tile_case<576, 512>(ctx, dst);
         } break;
-#endif // GGML_CUDA_FA_D32_ONLY
+#endif // GGML_CUDA_FA_D32_D64_ONLY
         default: {
             GGML_ABORT("Unsupported head size");
         } break;

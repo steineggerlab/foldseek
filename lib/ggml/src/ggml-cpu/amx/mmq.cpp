@@ -202,12 +202,6 @@ struct tile_config_t{
 //
 
 inline void ggml_tile_config_init(void) {
-    static thread_local bool done = false;
-
-    if (done) {
-        return;
-    }
-
     alignas(64) tile_config_t tc = {};
     tc.palette_id = 1;
     tc.start_row = 0;
@@ -221,7 +215,6 @@ inline void ggml_tile_config_init(void) {
     tc.rows[7] = 16;  tc.colsb[7] = 64;
 
     _tile_loadconfig(&tc);
-    done = true;
 }
 
 // we need an extra 16 * 4B (TILE_N * int32_t) for each NB/KB block for compensation.

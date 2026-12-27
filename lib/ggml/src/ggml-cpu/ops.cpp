@@ -7,6 +7,9 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "amx-fp16.h"
+#define GGML_BLIS_ENABLE_FA
+#include "blis-f16.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -8735,7 +8738,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        const int32_t sliding_window = ggml_get_op_params_i32(dst, 5);
+        int64_t ic_lo = ic_start;
+        int64_t ic_hi = ic_end;
+        if (sliding_window > 0) {
+            ic_lo = std::max<int64_t>(ic_lo, (int64_t)iq1 - sliding_window);
+            ic_hi = std::min<int64_t>(ic_hi, (int64_t)iq1 + sliding_window + 1);
+        }
+        for (int64_t ic = ic_lo; ic < ic_hi; ++ic) {
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
@@ -8849,10 +8859,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         int ir0, int ir1) {
+    if (ggml_amx_flash_attn_ext_tiled(dst, ir0, ir1) ||
+        ggml_blis_flash_attn_ext_tiled(dst, ir0, ir1)) {
+        return;
+    }
+
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -8992,7 +9008,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
         memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
 
-        for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
+        const int32_t sliding_window = ggml_get_op_params_i32(dst, 5);
+        int64_t ic_lo = 0;
+        int64_t ic_hi = nek1;
+        if (sliding_window > 0) {
+            ic_lo = (std::max<int64_t>(0, (int64_t)iq1 - sliding_window) / KV_TILE_SZ) * KV_TILE_SZ;
+            ic_hi = std::min<int64_t>(nek1, (int64_t)(iq1 + tile_rows - 1) + sliding_window + 1);
+        }
+        for (int64_t ic = ic_lo; ic < ic_hi; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, nek1 - ic);
 
             // skip the tile entirely if all the masks are -inf

@@ -156,6 +156,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
 
+#ifndef GGML_CUDA_FA_D32_D64_ONLY
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
@@ -180,6 +181,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
             return;
         }
     }
+#endif // GGML_CUDA_FA_D32_D64_ONLY
 
     if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
             (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
@@ -192,6 +194,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 template <int DKQ, int DV>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef GGML_CUDA_FA_D32_D64_ONLY
+    ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);
+    return;
+#else
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * KQV  = dst;
     const ggml_tensor * Q    = dst->src[0];
@@ -283,6 +289,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     } else {
         GGML_ABORT("fatal error");
     }
+#endif // GGML_CUDA_FA_D32_D64_ONLY
 }
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -292,17 +299,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+#ifdef GGML_CUDA_FA_D32_D64_ONLY
+    GGML_UNUSED_VARS(cc, KQV, K, mask);
+#endif
 
     switch (Q->ne[0]) {
         case 32:
             GGML_ASSERT(V->ne[0] == 32);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 32,  32>(ctx, dst);
             break;
-#ifndef GGML_CUDA_FA_D32_ONLY
         case 64:
             GGML_ASSERT(V->ne[0] == 64);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 64,  64>(ctx, dst);
             break;
+#ifndef GGML_CUDA_FA_D32_D64_ONLY
         case 80:
             GGML_ASSERT(V->ne[0] == 80);
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2< 80,  80>(ctx, dst);
@@ -415,7 +425,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<576, 512,  4>(ctx, dst);
             }
         } break;
-#endif // GGML_CUDA_FA_D32_ONLY
+#endif // GGML_CUDA_FA_D32_D64_ONLY
         default:
             GGML_ABORT("fatal error");
             break;
@@ -440,8 +450,8 @@ typedef void (* fattn_vec_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 // Vector kernel for the given head size and K/V types, nullptr if its template instance was not compiled:
 static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, const ggml_type type_K, const ggml_type type_V) {
-#ifdef GGML_CUDA_FA_D32_ONLY
-    // no vector kernels are compiled; head size 32 never uses them
+#ifdef GGML_CUDA_FA_D32_D64_ONLY
+    // no vector kernels are compiled in reduced head-size builds
     GGML_UNUSED(head_size); GGML_UNUSED(type_K); GGML_UNUSED(type_V);
     return nullptr;
 #else
@@ -562,12 +572,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
 
-#ifdef GGML_CUDA_FA_D32_ONLY
-    // only the head size 32 kernels are compiled
-    if (K->ne[0] != 32 || V->ne[0] != 32) {
+#ifdef GGML_CUDA_FA_D32_D64_ONLY
+    // only head sizes 32 and 64 without logit softcapping are compiled
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+    if ((K->ne[0] != 32 && K->ne[0] != 64) || V->ne[0] != K->ne[0] || logit_softcap != 0.0f) {
         return BEST_FATTN_KERNEL_NONE;
     }
-#endif // GGML_CUDA_FA_D32_ONLY
+#endif // GGML_CUDA_FA_D32_D64_ONLY
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
@@ -650,9 +662,26 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    const bool io_f16 = Q->type == GGML_TYPE_F16 || KQV->type == GGML_TYPE_F16;
+    if (io_f16) {
+        if (Q->type != GGML_TYPE_F16 || KQV->type != GGML_TYPE_F16 ||
+                Q->nb[1] % sizeof(half2) != 0 || Q->nb[2] % sizeof(half2) != 0 || Q->nb[3] % sizeof(half2) != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        if ((turing_mma_available(cc) || ((amd_wmma_available(cc) || amd_mfma_available(cc)) && Q->ne[0] <= 256)) &&
+                Q->ne[0] != 40 && Q->ne[0] != 72) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
+#ifdef GGML_CUDA_FA_D32_D64_ONLY
+    const bool can_use_vector_kernel = false;
+#else
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+#endif
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
@@ -714,7 +743,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
-    if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
+    if ((amd_wmma_available(cc) && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }

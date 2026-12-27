@@ -61,17 +61,28 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# Foldseek: skip the FlashAttention kernels without GGML_CUDA_FA and custom matmul kernels with GGML_CUDA_FORCE_CUBLAS
+if (GGML_CUDA_FA AND GGML_CUDA_FA_D32_D64_ONLY)
+    list(APPEND GGML_SOURCES_ROCM
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-tile-instance-dkq32-dv32.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-tile-instance-dkq64-dv64.cu")
+elseif (GGML_CUDA_FA)
+    file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${SRCS})
+    file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${SRCS})
+    ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+    list(APPEND GGML_SOURCES_ROCM ${SRCS})
+else()
+    list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX ".*fattn.*")
+endif()
+if (NOT GGML_CUDA_FORCE_CUBLAS)
+    file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${SRCS})
+    file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${SRCS})
+endif()
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
@@ -119,6 +130,10 @@ endif()
 
 if (NOT GGML_CUDA_FA)
     add_compile_definitions(GGML_CUDA_NO_FA)
+endif()
+
+if (GGML_CUDA_FA_D32_D64_ONLY)
+    add_compile_definitions(GGML_CUDA_FA_D32_D64_ONLY)
 endif()
 
 if (CXX_IS_HIPCC)

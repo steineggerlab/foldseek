@@ -53,6 +53,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-quants.h"
 #include "simd-mappings.h"
+#include "blis-f16.h"
 
 #include <array>
 #include <type_traits>
@@ -3802,6 +3803,9 @@ class tinyBLAS_PPC {
  * @param Ctype is GGML data type of `C`
  * @return true if this function was able to service the matmul request
  */
+
+// Packed F16 x F32 -> F32 BLIS GEMM lives in blis-f16.h (shared with runtime AVX-512F dispatch).
+
 bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
                      const void *A, int64_t lda, const void *B, int64_t ldb, void *C,
                      int64_t ldc, int Atype, int Btype, int Ctype) {
@@ -3823,6 +3827,10 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     if (Ctype != GGML_TYPE_F32)
         return false;
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
+    if (!(Atype == GGML_TYPE_F16 && Btype == GGML_TYPE_F32))
+        return false;
+#endif
 
     switch (Atype) {
 
@@ -3955,7 +3963,17 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     }
 
     case GGML_TYPE_F16: {
+        if (Btype == GGML_TYPE_F32 && ggml_amx_sgemm_f16_f32(params, m, n, k,
+                (const ggml_fp16_t *)A, lda, (const float *)B, ldb, (float *)C, ldc)) {
+            return true;
+        }
 #if defined(__AVX512F__)
+        if (Btype == GGML_TYPE_F32) {
+            return ggml_blis_sgemm_f16_f32(params, m, n, k,
+                (const ggml_fp16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc);
+        }
         if (Btype == GGML_TYPE_F16) {
             tinyBLAS<16, __m512, __m512, ggml_fp16_t, ggml_fp16_t, float> tb{ params, k,
                 (const ggml_fp16_t *)A, lda,
@@ -3964,6 +3982,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             return tb.matmul(m, n);
         }
 #elif (defined(__AVX__) || defined(__AVX2__)) && defined(__F16C__)
+#if defined(__AVX2__) && defined(__FMA__)
+        if (Btype == GGML_TYPE_F32) {
+            return ggml_blis_sgemm_f16_f32(params, m, n, k,
+                (const ggml_fp16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc);
+        }
+#endif
         if (Btype == GGML_TYPE_F16) {
             tinyBLAS<8, __m256, __m256, ggml_fp16_t, ggml_fp16_t, float> tb{ params, k,
                 (const ggml_fp16_t *)A, lda,
@@ -3971,7 +3997,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }
-#elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+        if (Btype == GGML_TYPE_F32) {
+            return ggml_blis_sgemm_f16_f32(params, m, n, k,
+                (const ggml_fp16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc);
+        }
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
         if (n < 8)
             return false;
         if (Btype == GGML_TYPE_F16) {
@@ -3981,6 +4014,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }
+#endif
 #elif defined(__ARM_NEON) && !defined(_MSC_VER)
         if (Btype == GGML_TYPE_F32) {
             tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,

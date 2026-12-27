@@ -2508,6 +2508,11 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Bidirectional sliding window half-width (keys within [q - w, q + w]). Set 0 to disable.
+    GGML_API void ggml_flash_attn_ext_set_sliding_window(
+            struct ggml_tensor * a,
+            int32_t              sliding_window);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

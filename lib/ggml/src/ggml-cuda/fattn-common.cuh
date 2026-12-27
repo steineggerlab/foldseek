@@ -39,7 +39,9 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+                            const int32_t sliding_window,
+                            const bool io_f16);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -732,10 +734,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const int blocks_per_tile,
         const uint3 fd_iter_j_z_ne12,
         const uint3 fd_iter_j_z,
-        const uint3 fd_iter_j) {
+        const uint3 fd_iter_j,
+        const bool io_f16) {
     constexpr int ncols = ncols1*ncols2;
     ggml_cuda_pdl_lc();
-    float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
+    float        * dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
 
     const int tile_idx = blockIdx.x; // One block per output tile.
@@ -766,18 +769,16 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         return;
     }
 
-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+    const size_t dst_off = size_t(sequence)*ne02*ne01*D + size_t(jt)*ne02*(ncols1*D) + size_t(zt_Q)*D + size_t(j*ne02 + c)*D + tid;
+    dst += dst_off;
+    half * dst_h = ((half *) dst_ptr) + dst_off;
 
     ggml_cuda_pdl_sync();
     // Load the partial result that needs a fixup
-    float dst_val = *dst;
-    float max_val;
-    float rowsum;
-    {
-        const float2 tmp = dst_fixup[b_last*ncols + jc];
-        max_val = tmp.x;
-        rowsum  = tmp.y;
-    }
+    const float2 tmp_last = dst_fixup[b_last*ncols + jc];
+    float max_val = tmp_last.x;
+    float rowsum  = tmp_last.y;
+    float dst_val = io_f16 ? __half2float(*dst_h) * rowsum : *dst;
 
     // Combine with all previous blocks in this tile.
     for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
@@ -800,7 +801,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    if (io_f16) {
+        *dst_h = __float2half(dst_val / rowsum);
+    } else {
+        *dst = dst_val / rowsum;
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -816,8 +821,9 @@ static __global__ void flash_attn_stream_k_fixup_general(
         const uint3 fd_iter_k_j_z_ne12,
         const uint3 fd_iter_k_j_z,
         const uint3 fd_iter_k_j,
-        const uint3 fd_iter_k) {
-    float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
+        const uint3 fd_iter_k,
+        const bool io_f16) {
+    float        * dst       = dst_ptr;
     const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
     constexpr int ncols = ncols1*ncols2;
 
@@ -856,7 +862,9 @@ static __global__ void flash_attn_stream_k_fixup_general(
         return;
     }
 
-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+    const size_t dst_off = size_t(sequence)*ne02*ne01*D + size_t(jt)*ne02*(ncols1*D) + size_t(zt_Q)*D + size_t(j*ne02 + c)*D + tid;
+    dst += dst_off;
+    half * dst_h = ((half *) dst_ptr) + dst_off;
 
     // Load the partial result that needs a fixup:
     float dst_val = 0.0f;
@@ -864,11 +872,10 @@ static __global__ void flash_attn_stream_k_fixup_general(
     float rowsum  = 0.0f;
     ggml_cuda_pdl_sync();
     {
-        dst_val = *dst;
-
         const float2 tmp = dst_fixup[bidx0*ncols + jc];
         max_val = tmp.x;
         rowsum  = tmp.y;
+        dst_val = io_f16 ? __half2float(*dst_h) * rowsum : *dst;
     }
 
     // Iterate over previous blocks and compute the combined results.
@@ -911,7 +918,11 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    if (io_f16) {
+        *dst_h = __float2half(dst_val / rowsum);
+    } else {
+        *dst = dst_val / rowsum;
+    }
 }
 
 template<int D> // D == head size
@@ -991,8 +1002,9 @@ void launch_fattn(
 
     ggml_tensor * KQV = dst;
 
-    GGML_ASSERT(Q->type == GGML_TYPE_F32);
-    GGML_ASSERT(KQV->type == GGML_TYPE_F32);
+    const bool io_f16 = Q->type == GGML_TYPE_F16;
+    GGML_ASSERT(Q->type == GGML_TYPE_F32 || io_f16);
+    GGML_ASSERT(KQV->type == (io_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32));
 
     GGML_ASSERT(Q->nb[0] == ggml_element_size(Q));
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
@@ -1106,10 +1118,12 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
+    const int32_t sliding_window = ggml_get_op_params_i32(KQV, 5);
+
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
-    //     multiple sequences of possibly different lengths.
-    if (!use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    //     multiple sequences of possibly different lengths. Skip when analytical sliding_window bounds are active.
+    if (!use_sparse && sliding_window <= 0 && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1137,21 +1151,18 @@ void launch_fattn(
 
     dim3 blocks_num;
     if (stream_k) {
-        auto should_use_stream_k = [](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [](const int cc, const int ntiles_dst, const int max_blocks) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                 return true;
             }
-            if (amd_wmma_available(cc) && DKQ == 64) {
-                return true; // TODO better configuration
-            }
             return tiles_efficiency_percent < 75;
         };
 
         const int  max_blocks   = max_blocks_per_sm*nsm;
-        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks, Q->ne[0]);
+        const bool use_stream_k = should_use_stream_k(cc, ntiles_dst, max_blocks);
 
         blocks_num.x = ntiles_dst;
         blocks_num.y = 1;
@@ -1249,7 +1260,9 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        sliding_window,
+        io_f16
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -1270,7 +1283,7 @@ void launch_fattn(
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
                 (float *) KQV->data, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2);
+                 gqa_ratio, bpt, fd0, fd1, fd2, io_f16);
         } else if (ntiles_dst % blocks_num.x != 0) {
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.
             const int total_work = ntiles_KV * ntiles_dst;
@@ -1287,7 +1300,7 @@ void launch_fattn(
             ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_general<DV, ncols1, ncols2>, launch_params,
                 (float *) KQV->data, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
-                 fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
+                 fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k, io_f16);
         }
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);

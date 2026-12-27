@@ -17,21 +17,63 @@ static __global__ void norm_f32(
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
 
-    float2 mean_var = make_float2(0.0f, 0.0f);
-
-    ggml_cuda_pdl_sync();
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = ggml_cuda_cast<float>(x[col]);
-        mean_var.x += xi;
-        mean_var.y += xi * xi;
-    }
-
-    // sum up partial sums
     extern __shared__ float2 s_sum2[];
-    mean_var = block_reduce<block_reduce_method::SUM, block_size>(mean_var, s_sum2);
+    float * s_sum = (float *) s_sum2;
+    ggml_cuda_pdl_sync();
+    if constexpr (std::is_same_v<T_out, half>) {
+        constexpr int MAX_REG = 4;
+        constexpr size_t in_align = std::is_same_v<T_in, float> ? 7 : 3;
+        if ((ncols & 1) == 0 && ncols <= 2 * MAX_REG * block_size &&
+                (((uintptr_t) x & in_align) | ((uintptr_t) dst & 3)) == 0) {
+            const int ncols2 = ncols >> 1;
+            float2 reg[MAX_REG];
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < MAX_REG; ++i) {
+                const int col = tid + i * block_size;
+                if (col < ncols2) {
+                    const float2 f = std::is_same_v<T_in, float>
+                        ? ((const float2 *) x)[col] : __half22float2(((const half2 *) x)[col]);
+                    reg[i] = f;
+                    sum += f.x + f.y;
+                }
+            }
+            const float mean = block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum) / ncols;
+            float var_sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < MAX_REG; ++i) {
+                const int col = tid + i * block_size;
+                if (col < ncols2) {
+                    const float d0 = reg[i].x - mean;
+                    const float d1 = reg[i].y - mean;
+                    var_sum += d0 * d0 + d1 * d1;
+                }
+            }
+            const float var = block_reduce<block_reduce_method::SUM, block_size>(var_sum, s_sum + 32) / ncols;
+            const float inv_std = rsqrtf(var + eps);
+            half2 * dst2 = (half2 *) dst;
+#pragma unroll
+            for (int i = 0; i < MAX_REG; ++i) {
+                const int col = tid + i * block_size;
+                if (col < ncols2) {
+                    dst2[col] = __float22half2_rn(make_float2((reg[i].x - mean) * inv_std, (reg[i].y - mean) * inv_std));
+                }
+            }
+            return;
+        }
+    }
+    float sum = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        sum += ggml_cuda_cast<float>(x[col]);
+    }
+    const float mean = block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum) / ncols;
 
-    const float mean = mean_var.x / ncols;
-    const float var = mean_var.y / ncols - mean * mean;
+    float var_sum = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float d = ggml_cuda_cast<float>(x[col]) - mean;
+        var_sum += d * d;
+    }
+    const float var = block_reduce<block_reduce_method::SUM, block_size>(var_sum, s_sum + 32) / ncols;
     const float inv_std = rsqrtf(var + eps);
 
     for (int col = tid; col < ncols; col += block_size) {
@@ -287,6 +329,17 @@ static void norm_f32_cuda(
         const T_in * x, T_out * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
     const dim3 blocks_num(nrows, nchannels, nsamples);
+    if constexpr (std::is_same_v<T_out, half>) {
+        if (ncols <= 2048 && (ncols & 1) == 0) {
+            constexpr size_t smem = 32 * sizeof(float2);
+            if (ncols <= 512) {
+                norm_f32<64, T_in, T_out><<<blocks_num, dim3(64, 1, 1), smem, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            } else {
+                norm_f32<256, T_in, T_out><<<blocks_num, dim3(256, 1, 1), smem, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            }
+            return;
+        }
+    }
     if (ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
         norm_f32<WARP_SIZE, T_in, T_out><<<blocks_num, block_dims, 0, stream>>>(x, dst, ncols, stride_row, stride_channel, stride_sample, eps);

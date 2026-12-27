@@ -95,6 +95,13 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
+void ggml_cuda_op_add_cos_mm_add_cos(ggml_backend_cuda_context & ctx,
+                                     const ggml_tensor * h,
+                                     const ggml_tensor * phi1,
+                                     const ggml_tensor * M,
+                                     const ggml_tensor * phi2,
+                                     ggml_tensor * dst);
+
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
 }

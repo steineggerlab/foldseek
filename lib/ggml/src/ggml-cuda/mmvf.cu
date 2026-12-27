@@ -4,6 +4,7 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+#ifndef GGML_CUDA_FORCE_CUBLAS
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const float * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -630,9 +631,14 @@ static void mul_mat_vec_f_cuda(
         nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
+#endif // GGML_CUDA_FORCE_CUBLAS
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, fusion);
+    if (dst != nullptr) { GGML_ABORT("mmvf kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
+#else
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
     GGML_ASSERT(         dst->type == GGML_TYPE_F32);
@@ -726,6 +732,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
     }
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 void ggml_cuda_op_mul_mat_vec_f(
@@ -733,6 +740,10 @@ void ggml_cuda_op_mul_mat_vec_f(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(ctx, src0, src1, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i, row_low, row_high, src1_ncols, src1_padded_row_size, stream);
+    if (dst != nullptr) { GGML_ABORT("mmvf kernels are not compiled (GGML_CUDA_FORCE_CUBLAS)"); }
+#else
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
@@ -787,9 +798,14 @@ void ggml_cuda_op_mul_mat_vec_f(
     }
 
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
+#endif // GGML_CUDA_FORCE_CUBLAS
 }
 
 bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11) {
+#ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED_VARS(type, cc, src0_ne, src0_nb, ne11);
+    return false;
+#endif // GGML_CUDA_FORCE_CUBLAS
     if (src0_ne[0] % 2 != 0) {
         return false;
     }
