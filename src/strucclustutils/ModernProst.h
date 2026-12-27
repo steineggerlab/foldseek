@@ -115,8 +115,9 @@ private:
     bool stage(const std::vector<std::string> & seqs, Staged & st, int slot, const Cached * keep);
     bool upload(Staged & st);
     bool compute_async(Staged & st);
-    bool collect(Staged & st, std::vector<std::vector<float>> & logits_3di,
-                 std::vector<std::vector<float>> & logits_12st);
+    bool collect(Staged & st, std::vector<float> & logits_3di, std::vector<float> & logits_12st);
+    std::vector<float> buf_3di;
+    std::vector<float> buf_12st;
     ggml_cgraph * build_graph(Cached & c, int n_tokens, int n_seq);
     std::vector<int32_t> tokenize(const std::string & aa) const;
     int bucket_for(int n) const;

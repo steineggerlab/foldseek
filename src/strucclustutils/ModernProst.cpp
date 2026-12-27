@@ -779,21 +779,13 @@ bool ModernProst::compute_async(Staged & st) {
     return ok;
 }
 
-bool ModernProst::collect(Staged & st, std::vector<std::vector<float>> & logits_3di,
-                          std::vector<std::vector<float>> & logits_12st) {
+bool ModernProst::collect(Staged & st, std::vector<float> & logits_3di, std::vector<float> & logits_12st) {
     ggml_backend_synchronize(backend);
     const size_t tot = (size_t) st.n * st.B;
-    std::vector<float> a3(tot * 20), a12(tot * 12);
-    ggml_backend_tensor_get(st.c->out_3di,  a3.data(),  0, a3.size()  * sizeof(float));
-    ggml_backend_tensor_get(st.c->out_12st, a12.data(), 0, a12.size() * sizeof(float));
-    logits_3di.assign(st.B, {});
-    logits_12st.assign(st.B, {});
-    for (int b = 0; b < st.B; ++b) {
-        const size_t L = st.ids[b].size();
-        const size_t o = (size_t) b * st.n;
-        logits_3di[b].assign (a3.begin()  + o * 20, a3.begin()  + (o + L) * 20);
-        logits_12st[b].assign(a12.begin() + o * 12, a12.begin() + (o + L) * 12);
-    }
+    logits_3di.resize(tot * 20);
+    logits_12st.resize(tot * 12);
+    ggml_backend_tensor_get(st.c->out_3di,  logits_3di.data(),  0, logits_3di.size()  * sizeof(float));
+    ggml_backend_tensor_get(st.c->out_12st, logits_12st.data(), 0, logits_12st.size() * sizeof(float));
     return true;
 }
 
@@ -919,13 +911,14 @@ bool ModernProst::predict_profiles_many(const std::vector<std::string> & seqs,
         for (size_t i = 0; i < N; ++i) empty += seqs[i].empty();
         if (empty) on_done(empty);
     }
-    auto to_records = [&](const std::vector<size_t> & idx,
-                          std::vector<std::vector<float>> & l3, std::vector<std::vector<float>> & l12) {
+    auto to_records = [&](const std::vector<size_t> & idx, int n_tok,
+                          const std::vector<float> & logits_3di, const std::vector<float> & logits_12st) {
         size_t finished = 0;
         for (size_t q = 0; q < idx.size(); ++q) {
             const size_t k = idx[q];
-            logits_to_record(l3[q].data(),  items[k].seq.size(), 20, BACKPROB_3DI,  part3[k]);
-            logits_to_record(l12[q].data(), items[k].seq.size(), 12, BACKPROB_12ST, part12[k]);
+            const size_t o = q * (size_t) n_tok;
+            logits_to_record(logits_3di.data()  + o * 20, items[k].seq.size(), 20, BACKPROB_3DI,  part3[k]);
+            logits_to_record(logits_12st.data() + o * 12, items[k].seq.size(), 12, BACKPROB_12ST, part12[k]);
             finished += --left[items[k].owner] == 0;
         }
         if (on_done && finished) on_done(finished);
@@ -937,16 +930,23 @@ bool ModernProst::predict_profiles_many(const std::vector<std::string> & seqs,
         Staged cur;
         if (!stage(seqs_b, cur, (int) (bi & 1), prev_idx ? prev.c : nullptr)) return false;
         if (!upload(cur)) return false;
-        std::vector<std::vector<float>> l3, l12;
-        if (prev_idx && !collect(prev, l3, l12)) return false;
-        if (!compute_async(cur)) return false;
-        if (prev_idx) to_records(*prev_idx, l3, l12);
-        prev = std::move(cur); prev_idx = &batches[bi];
+        if (prev_idx && !collect(prev, buf_3di, buf_12st)) {
+            return false;
+        }
+        if (!compute_async(cur)) {
+            return false;
+        }
+        if (prev_idx) {
+            to_records(*prev_idx, prev.n, buf_3di, buf_12st);
+        }
+        prev = std::move(cur);
+        prev_idx = &batches[bi];
     }
     if (prev_idx) {
-        std::vector<std::vector<float>> l3, l12;
-        if (!collect(prev, l3, l12)) return false;
-        to_records(*prev_idx, l3, l12);
+        if (!collect(prev, buf_3di, buf_12st)) {
+            return false;
+        }
+        to_records(*prev_idx, prev.n, buf_3di, buf_12st);
     }
 
     std::vector<std::vector<std::pair<int, size_t>>> byOwner(N);
