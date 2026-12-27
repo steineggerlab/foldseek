@@ -29,7 +29,7 @@ struct ModernProstHparams {
 };
 
 struct ModernProstNoble {
-    ggml_tensor * linear = nullptr;
+    ggml_tensor * linear = nullptr, * linear_up = nullptr;
     ggml_tensor * w_down = nullptr, * w_up = nullptr, * m = nullptr;
     ggml_tensor * omega1 = nullptr, * phi1 = nullptr, * omega2 = nullptr, * phi2 = nullptr;
 };
