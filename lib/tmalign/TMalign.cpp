@@ -19,6 +19,7 @@
 #include "Kabsch.h"
 #include <unordered_map>
 #include <cstdint>
+#include <memory>
 #include "affineneedlemanwunsch.h"
 #include "basic_fun.h"
 
@@ -412,6 +413,87 @@ static uint64_t hashCut(const int *i_ali, int n_cut)
     return h;
 }
 
+// Alignments of at least this many residues are searched with VisitedTransforms. Most of their starts
+// come to the same few superpositions, but only slowly to exactly the same residue set.
+static const int VISITED_TRANSFORMS_MIN_LEN = 1 << 20;
+
+// Superpositions that a search already continued from, with the earliest iteration it did so
+class VisitedTransforms
+{
+public:
+    VisitedTransforms(const Coordinates &xtm, int Lali)
+    {
+        double c[3] = {0, 0, 0};
+        for (int i = 0; i < Lali; i++)
+        {
+            c[0] += xtm.x[i];
+            c[1] += xtm.y[i];
+            c[2] += xtm.z[i];
+        }
+        for (int d = 0; d < 3; d++) c[d] /= Lali;
+        double maxDist = 0;
+        for (int i = 0; i < Lali; i++)
+        {
+            const double dx = xtm.x[i] - c[0], dy = xtm.y[i] - c[1], dz = xtm.z[i] - c[2];
+            maxDist = std::max(maxDist, dx * dx + dy * dy + dz * dz);
+        }
+        // the centroid and one point at the outer radius in every direction
+        for (int p = 0; p < 4; p++)
+            for (int d = 0; d < 3; d++)
+                points[p][d] = c[d] + ((p == d + 1) ? sqrt(maxDist) : 0);
+    }
+
+    // Whether the superposition t, u was seen before at the same or an earlier iteration. Remembers it otherwise.
+    bool seen(const float t[3], const float u[3][3], int it)
+    {
+        Entry e;
+        e.it = it;
+        for (int p = 0; p < 4; p++)
+            for (int d = 0; d < 3; d++)
+                e.moved[p][d] = t[d] + u[d][0] * points[p][0] + u[d][1] * points[p][1] + u[d][2] * points[p][2];
+        int64_t cell[3];
+        for (int d = 0; d < 3; d++) cell[d] = (int64_t) floor(e.moved[0][d] / MAX_DIST);
+        for (int64_t x = cell[0] - 1; x <= cell[0] + 1; x++)
+            for (int64_t y = cell[1] - 1; y <= cell[1] + 1; y++)
+                for (int64_t z = cell[2] - 1; z <= cell[2] + 1; z++)
+                {
+                    std::unordered_map<uint64_t, std::vector<Entry> >::const_iterator found = cells.find(key(x, y, z));
+                    if (found == cells.end()) continue;
+                    for (size_t i = 0; i < found->second.size(); i++)
+                        if (found->second[i].it <= it && isClose(found->second[i], e)) return true;
+                }
+        cells[key(cell[0], cell[1], cell[2])].push_back(e);
+        return false;
+    }
+
+private:
+    // in Angstrom, for every point
+    static constexpr double MAX_DIST = 0.5;
+    struct Entry
+    {
+        double moved[4][3];
+        int it;
+    };
+    double points[4][3];
+    std::unordered_map<uint64_t, std::vector<Entry> > cells;
+
+    static uint64_t key(int64_t x, int64_t y, int64_t z)
+    {
+        return ((uint64_t)(x & 0x1FFFFF) << 42) | ((uint64_t)(y & 0x1FFFFF) << 21) | (uint64_t)(z & 0x1FFFFF);
+    }
+
+    static bool isClose(const Entry &a, const Entry &b)
+    {
+        for (int p = 0; p < 4; p++)
+        {
+            double dist = 0;
+            for (int d = 0; d < 3; d++) dist += (a.moved[p][d] - b.moved[p][d]) * (a.moved[p][d] - b.moved[p][d]);
+            if (dist > MAX_DIST * MAX_DIST) return false;
+        }
+        return true;
+    }
+};
+
 // Centroids of consecutive blocks of aligned residues, to bound the distances in a block
 struct AlnBlocks
 {
@@ -560,7 +642,7 @@ static void TMscore8_search_standard_start(Coordinates &r1, Coordinates &r2,
                                            int L_frag, int i, int *k_ali, int *i_ali,
                                            float local_d0_search, float score_d8, float d0, float * mem,
                                            float &score_max, float t0[3], float u0[3][3],
-                                           VisitedCuts *visited, const AlnBlocks *blocks)
+                                           VisitedCuts *visited, const AlnBlocks *blocks, VisitedTransforms *transforms)
 {
     int m, ka, k, n_cut;
     float score, rmsd, d;
@@ -587,6 +669,7 @@ static void TMscore8_search_standard_start(Coordinates &r1, Coordinates &r2,
     }
     //extract rotation matrix based on the fragment
     KabschFast(r1, r2, L_frag, &rmsd, t, u, mem);
+    if (transforms != NULL && transforms->seen(t, u, -1)) return;
 
     //get subsegment of this fragment
     d = local_d0_search - 1;
@@ -635,6 +718,7 @@ static void TMscore8_search_standard_start(Coordinates &r1, Coordinates &r2,
         }
         //extract rotation matrix based on the fragment
         KabschFast(r1, r2, n_cut, &rmsd, t, u, mem);
+        if (transforms != NULL && transforms->seen(t, u, it)) break;
         n_cut = rotate_score_fun8(xtm, ytm, xt, Lali, t, u, d, i_ali, &score,
                                   score_d8, d0, mem, blocks, score_max);
         if (score>score_max)
@@ -754,12 +838,14 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
                 float *blockMem = (float *) mem_align(ALIGN_FLOAT, 6 * (Lali + 2 * VECSIZE_FLOAT) * sizeof(float));
                 StartsResult best;
                 VisitedCuts visited;
+                std::unique_ptr<VisitedTransforms> transforms;
+                if (Lali >= VISITED_TRANSFORMS_MIN_LEN) transforms.reset(new VisitedTransforms(xtm, Lali));
                 const size_t blockEnd = std::min((block + 1) * blockSize, taskStarts);
                 for (size_t s = block * blockSize; s < blockEnd; s++)
                 {
                     TMscore8_search_standard_start(blockR1, blockR2, xtm, ytm, blockXt, Lali,
                                                    starts[s].first, starts[s].second, blockKAli.data(), blockIAli.data(),
-                                                   local_d0_search, score_d8, d0, blockMem, best.score, best.t, best.u, &visited, &alnBlocks);
+                                                   local_d0_search, score_d8, d0, blockMem, best.score, best.t, best.u, &visited, &alnBlocks, transforms.get());
                 }
                 blockResults[block] = best;
                 free(blockMem);
@@ -784,7 +870,7 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
     {
         TMscore8_search_standard_start(r1, r2, xtm, ytm, xt, Lali, starts[s].first, starts[s].second, k_ali.data(), i_ali.data(),
                                        local_d0_search, score_d8, d0, mem, score_max, t0, u0,
-                                       s + 1 < starts.size() ? &visited : NULL, s + 1 < starts.size() ? &alnBlocks : NULL);
+                                       s + 1 < starts.size() ? &visited : NULL, s + 1 < starts.size() ? &alnBlocks : NULL, NULL);
     }
     return score_max;
 }

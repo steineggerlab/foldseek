@@ -14,6 +14,8 @@
 #include <map>
 #include <algorithm>
 #include <array>
+#include <mutex>
+#include <numeric>
 #include <atomic>
 #include <memory>
 #include <climits>
@@ -481,6 +483,214 @@ struct SuperpositionFit {
     }
 };
 
+// the transform that applies second after first
+static RigidTransform compose(const RigidTransform &second, const RigidTransform &first) {
+    RigidTransform out;
+    for (int i = 0; i < 3; i++) {
+        const double r0 = second.R[3 * i], r1 = second.R[3 * i + 1], r2 = second.R[3 * i + 2];
+        for (int j = 0; j < 3; j++) {
+            out.R[3 * i + j] = (float) (r0 * first.R[j] + r1 * first.R[3 + j] + r2 * first.R[6 + j]);
+        }
+        out.T[i] = (float) (r0 * first.T[0] + r1 * first.T[1] + r2 * first.T[2] + second.T[i]);
+    }
+    return out;
+}
+
+static RigidTransform inverse(const RigidTransform &tr) {
+    RigidTransform out;
+    for (int i = 0; i < 3; i++) {
+        double t = 0.0;
+        for (int j = 0; j < 3; j++) {
+            out.R[3 * i + j] = tr.R[3 * j + i];
+            t += (double) tr.R[3 * j + i] * tr.T[j];
+        }
+        out.T[i] = (float) -t;
+    }
+    return out;
+}
+
+// Complex pairs with at least this many chain-to-chain alignments reuse the results of chain copies
+const size_t MIN_ALNS_FOR_COPIES = 1u << 20;
+
+// The chains of a huge complex are mostly copies of a few chains, placed by the symmetry of the
+// assembly. Finds the copies, and the symmetry operators that map the whole complex onto itself.
+class ChainCopies {
+public:
+    struct Operator {
+        RigidTransform tr;
+        // the chain that each chain is mapped onto
+        std::vector<unsigned int> image;
+    };
+    // first chain with the same coordinates up to a rigid transform, and the transform from it
+    std::vector<unsigned int> shape;
+    std::vector<RigidTransform> fromShape;
+    // the operators include the identity
+    std::vector<Operator> operators;
+    // first chain that an operator maps onto the chain
+    std::vector<unsigned int> orbit;
+
+    void clear() {
+        shape.clear();
+        fromShape.clear();
+        operators.clear();
+        orbit.clear();
+    }
+
+    void find(const std::vector<CaPool> &chains) {
+        clear();
+        findShapes(chains);
+        findOperators(chains);
+    }
+
+private:
+    // largest distance of the residues of two superposed copies, coordinates are rounded to 0.001
+    static constexpr float MAX_COPY_DIST = 0.02f;
+    // largest distance between a chain moved by a symmetry operator and the chain it is mapped onto
+    static constexpr float MAX_SYMMETRY_DIST = 0.5f;
+
+    static float dist(const CaPool &c, size_t i, size_t j) {
+        const float *x = c.xyz.data(), *y = x + c.len, *z = y + c.len;
+        return std::sqrt(BasicFunction::dist(x[i], y[i], z[i], x[j], y[j], z[j]));
+    }
+
+    static bool isCopy(const CaPool &a, const CaPool &b, RigidTransform &tr) {
+        const size_t len = a.len;
+        const size_t probes[4] = {0, len / 3, 2 * len / 3, len - 1};
+        for (int i = 0; i < 4; i++) {
+            for (int j = i + 1; j < 4; j++) {
+                if (std::fabs(dist(a, probes[i], probes[j]) - dist(b, probes[i], probes[j])) > 2 * MAX_COPY_DIST) {
+                    return false;
+                }
+            }
+        }
+        const float *ax = a.xyz.data(), *ay = ax + len, *az = ay + len;
+        const float *bx = b.xyz.data(), *by = bx + len, *bz = by + len;
+        SuperpositionFit fit;
+        for (size_t i = 0; i < len; i++) {
+            fit.add(ax[i], ay[i], az[i], bx[i], by[i], bz[i]);
+        }
+        if (!fit.solve(tr)) {
+            return false;
+        }
+        for (size_t i = 0; i < len; i++) {
+            float x, y, z;
+            tr.apply(ax[i], ay[i], az[i], x, y, z);
+            if (!(BasicFunction::dist(x, y, z, bx[i], by[i], bz[i]) < MAX_COPY_DIST * MAX_COPY_DIST)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void findShapes(const std::vector<CaPool> &chains) {
+        const RigidTransform identity = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 0, 0}};
+        shape.resize(chains.size());
+        fromShape.assign(chains.size(), identity);
+        std::unordered_map<unsigned int, std::vector<unsigned int>> shapesByLen;
+        for (size_t c = 0; c < chains.size(); c++) {
+            shape[c] = (unsigned int) c;
+            if (chains[c].len < 3) {
+                continue;
+            }
+            std::vector<unsigned int> &shapes = shapesByLen[chains[c].len];
+            for (size_t i = 0; i < shapes.size() && shape[c] == c; i++) {
+                RigidTransform tr;
+                if (isCopy(chains[shapes[i]], chains[c], tr)) {
+                    shape[c] = shapes[i];
+                    fromShape[c] = tr;
+                }
+            }
+            if (shape[c] == c) {
+                shapes.push_back((unsigned int) c);
+            }
+        }
+    }
+
+    void findOperators(const std::vector<CaPool> &chains) {
+        const size_t n = chains.size();
+        // centroid, first and last residue of every chain
+        struct Position {
+            float p[3][3];
+        };
+        std::vector<Position> pos(n);
+        std::vector<std::pair<float, unsigned int>> byX;
+        std::vector<unsigned int> copies(n, 0);
+        for (size_t c = 0; c < n; c++) {
+            const size_t len = chains[c].len;
+            if (len == 0) {
+                continue;
+            }
+            for (int d = 0; d < 3; d++) {
+                const float *v = chains[c].xyz.data() + d * len;
+                double sum = 0.0;
+                for (size_t i = 0; i < len; i++) {
+                    sum += v[i];
+                }
+                pos[c].p[0][d] = (float) (sum / len);
+                pos[c].p[1][d] = v[0];
+                pos[c].p[2][d] = v[len - 1];
+            }
+            byX.emplace_back(pos[c].p[0][0], (unsigned int) c);
+            copies[shape[c]]++;
+        }
+        std::sort(byX.begin(), byX.end());
+        // an operator maps every chain onto a copy, so the copies of any chain give all operators.
+        // Among the chains with the fewest copies, the longest one has the most accurate transforms.
+        size_t probe = n;
+        for (size_t c = 0; c < n; c++) {
+            if (copies[c] > 0 && chains[c].len >= 3 && (probe == n || copies[c] < copies[probe]
+                || (copies[c] == copies[probe] && chains[c].len > chains[probe].len))) {
+                probe = c;
+            }
+        }
+        orbit.resize(n);
+        for (size_t c = 0; c < n; c++) {
+            orbit[c] = (unsigned int) c;
+        }
+        for (size_t k = 0; k < n && probe < n; k++) {
+            if (shape[k] != probe) {
+                continue;
+            }
+            Operator op;
+            op.tr = fromShape[k];
+            op.image.assign(n, UINT_MAX);
+            std::vector<unsigned char> used(n, 0);
+            bool valid = true;
+            for (size_t c = 0; c < n && valid; c++) {
+                if (chains[c].len == 0) {
+                    op.image[c] = (unsigned int) c;
+                    continue;
+                }
+                float moved[3][3];
+                for (int i = 0; i < 3; i++) {
+                    op.tr.apply(pos[c].p[i][0], pos[c].p[i][1], pos[c].p[i][2], moved[i][0], moved[i][1], moved[i][2]);
+                }
+                std::vector<std::pair<float, unsigned int>>::const_iterator it =
+                    std::lower_bound(byX.begin(), byX.end(), std::make_pair(moved[0][0] - MAX_SYMMETRY_DIST, 0u));
+                for (; it != byX.end() && it->first <= moved[0][0] + MAX_SYMMETRY_DIST && op.image[c] == UINT_MAX; ++it) {
+                    const unsigned int o = it->second;
+                    bool same = shape[o] == shape[c] && used[o] == 0;
+                    for (int i = 0; i < 3 && same; i++) {
+                        same = BasicFunction::dist(moved[i][0], moved[i][1], moved[i][2], pos[o].p[i][0], pos[o].p[i][1], pos[o].p[i][2])
+                               < MAX_SYMMETRY_DIST * MAX_SYMMETRY_DIST;
+                    }
+                    if (same) {
+                        op.image[c] = o;
+                        used[o] = 1;
+                    }
+                }
+                valid = op.image[c] != UINT_MAX;
+            }
+            if (valid) {
+                for (size_t c = 0; c < n; c++) {
+                    orbit[op.image[c]] = std::min(orbit[op.image[c]], (unsigned int) c);
+                }
+                operators.push_back(op);
+            }
+        }
+    }
+};
+
 // Threads that have no query complex left to work on. The others claim them for nested loops, so there
 // are never more running threads than --threads.
 static std::atomic<int> spareThreads(0);
@@ -506,10 +716,15 @@ struct AssignmentCandidate {
     cluster_t mapping;
     RigidTransform tr;
     bool hasTransform = false;
+    // sorted symmetry classes of the mapped alignments, empty for complexes without symmetry
+    cluster_t classes;
 };
 
 // minimum number of seeds times alignments to refine the seeds in parallel
 const size_t MIN_SEED_WORK_FOR_THREADS = 1024;
+// mappings of symmetric complexes that share at least this part of their classes are variants
+const double MIN_VARIANT_SHARE = 0.9;
+
 // Maps the chains of two complexes onto each other. Every seed is the superposition of one chain-to-chain
 // alignment. Chains are mapped greedily by their TM-score contribution under it, then the superposition is
 // refit to the mapped chains, until the complex TM-score does not increase anymore.
@@ -530,6 +745,11 @@ public:
     void setChainTmSeeding(float thr, int covMode) {
         chainTmThr = thr;
         chainTmCovMode = covMode;
+    }
+
+    void setCopies(const ChainCopies &q, const ChainCopies &t) {
+        qCopies = &q;
+        dbCopies = &t;
     }
 
     // the different mappings by descending TM-score
@@ -576,9 +796,13 @@ public:
     std::set<cluster_t> selectDifferent(const std::vector<AssignmentCandidate> &mappings) const {
         std::set<cluster_t> selected;
         std::vector<unsigned char> pairUsed(searchResult.alnVec.size(), 0);
+        std::vector<unsigned char> qMark(numQ, 0), tMark(numT, 0);
         for (const AssignmentCandidate &candidate : mappings) {
             const cluster_t &mapping = candidate.mapping;
-            const bool different = std::none_of(mapping.begin(), mapping.end(), [&](unsigned int i) { return pairUsed[i]; });
+            // every rotation of a huge symmetric complex would be another mapping, only report the ones that use other chains
+            const bool different = hasSymmetry()
+                ? std::all_of(selected.begin(), selected.end(), [&](const cluster_t &s) { return disjoint(s, mapping, qMark, tMark); })
+                : std::none_of(mapping.begin(), mapping.end(), [&](unsigned int i) { return pairUsed[i]; });
             if (different) {
                 selected.insert(mapping);
                 for (unsigned int i : mapping) {
@@ -601,6 +825,12 @@ private:
     double scoreD8Sq;
     double searchCutSq;
     size_t numQ = 0, numT = 0;
+    const ChainCopies *qCopies = NULL;
+    const ChainCopies *dbCopies = NULL;
+    // Alignments that symmetry operators of the two complexes map onto each other are in the same class.
+    // Seeds of the same class end in equivalent mappings. Without symmetry, every alignment is a class.
+    std::vector<unsigned int> classOf;
+    size_t classNum = 0;
 
     // margin in Angstrom of the centroid distance bounds against rounding
     static constexpr float BOUND_SLACK = 0.01f;
@@ -668,6 +898,8 @@ private:
         radius.resize(n);
         reachSq.resize(n);
         const float scoreD8 = std::sqrt(scoreD8Sq);
+        const int extra = n >= MIN_ALNS_FOR_COPIES ? claimSpareThreads(threads - 1) : 0;
+#pragma omp parallel for schedule(static) num_threads(1 + extra) if (extra > 0)
         for (size_t i = 0; i < n; i++) {
             const ChainToChainAln &aln = searchResult.alnVec[i];
             const size_t m = aln.matches;
@@ -692,6 +924,61 @@ private:
             radius[i] = std::sqrt(rq) + std::sqrt(rt) + BOUND_SLACK;
             reachSq[i] = (radius[i] + scoreD8 + BOUND_SLACK) * (radius[i] + scoreD8 + BOUND_SLACK);
         }
+        releaseSpareThreads(extra);
+        findClasses();
+    }
+
+    bool hasSymmetry() const {
+        return qCopies != NULL && dbCopies != NULL && (qCopies->operators.size() > 1 || dbCopies->operators.size() > 1);
+    }
+
+    void findClasses() {
+        const size_t n = searchResult.alnVec.size();
+        classNum = n;
+        classOf.clear();
+        if (!hasSymmetry()) {
+            return;
+        }
+        typedef std::pair<uint64_t, uint64_t> ClassKey;
+        struct ClassKeyHash {
+            size_t operator()(const ClassKey &k) const {
+                return (k.first * 0x9E3779B97F4A7C15ULL) ^ ((k.second + 0x632BE59BD9B4E019ULL) * 0xD6E8FEB86659FD93ULL);
+            }
+        };
+        std::unordered_map<ClassKey, unsigned int, ClassKeyHash> classes;
+        classOf.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            const ChainToChainAln &aln = searchResult.alnVec[i];
+            // copies with the same matches share their runs
+            const ClassKey key(((uint64_t) qCopies->orbit[aln.qPool] << 32) | dbCopies->orbit[aln.dbPool],
+                               ((uint64_t) aln.runPool << 48) | aln.runStart);
+            classOf[i] = classes.emplace(key, (unsigned int) classes.size()).first->second;
+        }
+        classNum = classes.size();
+    }
+
+    size_t getClass(size_t i) const {
+        return classOf.empty() ? i : classOf[i];
+    }
+
+    // sorted classes of the alignments, the same for equivalent mappings
+    cluster_t getClasses(const cluster_t &mapping) const {
+        cluster_t classes;
+        classes.reserve(mapping.size());
+        for (unsigned int i : mapping) {
+            classes.push_back(classOf[i]);
+        }
+        std::sort(classes.begin(), classes.end());
+        return classes;
+    }
+
+    // keeps the first seed of every class
+    void dropEquivalentSeeds(std::vector<unsigned int> &seeds) const {
+        if (classOf.empty()) {
+            return;
+        }
+        std::unordered_set<unsigned int> seen;
+        seeds.erase(std::remove_if(seeds.begin(), seeds.end(), [&](unsigned int s) { return !seen.insert(classOf[s]).second; }), seeds.end());
     }
 
     double term(double d2) const {
@@ -906,18 +1193,40 @@ private:
         // threads do not pay off for a few seeds on a small complex pair
         const bool parallel = seeds.size() * searchResult.alnVec.size() >= MIN_SEED_WORK_FOR_THREADS;
         results.assign(seeds.size(), SeedResult());
-        const int extra = parallel ? claimSpareThreads((int) std::min((size_t) threads, seeds.size()) - 1) : 0;
+        size_t end = 0;
+        for (size_t start = 0; start < seeds.size(); start = end) {
+            const int extra = parallel ? claimSpareThreads((int) std::min((size_t) threads, seeds.size() - start) - 1) : 0;
+            // the seeds of huge complex pairs take long, look for threads that became idle in between
+            end = searchResult.alnVec.size() >= MIN_ALNS_FOR_COPIES ? std::min(seeds.size(), start + 4 * (1 + (size_t) extra)) : seeds.size();
 #pragma omp parallel num_threads(1 + extra) if (extra > 0)
-        {
-            Scratch sc;
+            {
+                Scratch sc;
 #pragma omp for schedule(dynamic, 1)
-            for (size_t k = 0; k < seeds.size(); k++) {
-                SeedResult &r = results[k];
-                runSeed(seeds[k], sc, r);
-                r.tooSmall = (r.mapping.size() < minSize);
+                for (size_t k = start; k < end; k++) {
+                    SeedResult &r = results[k];
+                    runSeed(seeds[k], sc, r);
+                    r.tooSmall = (r.mapping.size() < minSize);
+                }
             }
+            releaseSpareThreads(extra);
         }
-        releaseSpareThreads(extra);
+    }
+
+    bool disjoint(const cluster_t &a, const cluster_t &b, std::vector<unsigned char> &qMark, std::vector<unsigned char> &tMark) const {
+        for (unsigned int i : a) {
+            qMark[qIdx[i]] = 1;
+            tMark[tIdx[i]] = 1;
+        }
+        bool qShared = false, tShared = false;
+        for (unsigned int i : b) {
+            qShared |= (qMark[qIdx[i]] != 0);
+            tShared |= (tMark[tIdx[i]] != 0);
+        }
+        for (unsigned int i : a) {
+            qMark[qIdx[i]] = 0;
+            tMark[tIdx[i]] = 0;
+        }
+        return !qShared || !tShared;
     }
 
     void chainTms(size_t i, const RigidTransform &tr, float &qTm, float &tTm) const {
@@ -949,7 +1258,7 @@ private:
             }
         };
         for (unsigned int i = 0; i < alns.size(); i++) {
-            if (covered[i]) {
+            if (covered[getClass(i)]) {
                 continue;
             }
             if (qWanted[qIdx[i]]) {
@@ -966,14 +1275,15 @@ private:
         if (!seeds.empty() && seeds.back() == UINT_MAX) {
             seeds.pop_back();
         }
+        dropEquivalentSeeds(seeds);
         return seeds;
     }
 
     // adds the result of a seed, the alignments in its mapping do not have to be tried as seeds anymore
     void addResult(unsigned int seed, SeedResult &result, std::vector<SeedResult> &results, std::vector<unsigned char> &covered) const {
-        covered[seed] = 1;
+        covered[getClass(seed)] = 1;
         for (unsigned int i : result.mapping) {
-            covered[i] = 1;
+            covered[getClass(i)] = 1;
         }
         results.push_back(std::move(result));
     }
@@ -990,7 +1300,7 @@ private:
     void seedUntried(std::vector<SeedResult> &results, std::vector<unsigned char> &covered) const {
         std::vector<unsigned int> rest;
         for (unsigned int i = 0; i < searchResult.alnVec.size(); i++) {
-            if (!covered[i]) {
+            if (!covered[getClass(i)]) {
                 rest.push_back(i);
             }
         }
@@ -999,12 +1309,15 @@ private:
         });
         std::vector<unsigned int> seeds;
         std::vector<SeedResult> seedResults;
+        std::vector<unsigned char> inBatch(classNum, 0);
         size_t pos = 0;
         while (true) {
             seeds.clear();
             for (; pos < rest.size() && seeds.size() < (size_t) threads; pos++) {
-                if (!covered[rest[pos]]) {
+                const size_t c = getClass(rest[pos]);
+                if (!covered[c] && !inBatch[c]) {
                     seeds.push_back(rest[pos]);
+                    inBatch[c] = 1;
                 }
             }
             if (seeds.empty()) {
@@ -1013,7 +1326,7 @@ private:
             runSeeds(seeds, seedResults);
             for (size_t k = 0; k < seeds.size(); k++) {
                 // may be in the mapping of an earlier seed of the same batch
-                if (!covered[seeds[k]]) {
+                if (!covered[getClass(seeds[k])]) {
                     addResult(seeds[k], seedResults[k], results, covered);
                 }
             }
@@ -1053,11 +1366,113 @@ private:
         }
     }
 
+    // index of the alignment between two chains, or the number of alignments if there is none
+    size_t findAlignment(unsigned int qChainKey, unsigned int dbChainKey) const {
+        const std::vector<ChainToChainAln> &alns = searchResult.alnVec;
+        const std::vector<ChainToChainAln>::const_iterator it = std::lower_bound(alns.begin(), alns.end(), std::make_pair(qChainKey, dbChainKey),
+            [](const ChainToChainAln &a, const std::pair<unsigned int, unsigned int> &keys) {
+                return a.qChainKey != keys.first ? a.qChainKey < keys.first : a.dbChainKey < keys.second;
+            });
+        const bool found = it != alns.end() && it->qChainKey == qChainKey && it->dbChainKey == dbChainKey;
+        return found ? it - alns.begin() : alns.size();
+    }
+
+    // Whether two symmetry operators map the chain pairs of a onto the chain pairs of b
+    bool isEquivalent(const cluster_t &a, const cluster_t &b) const {
+        const std::vector<ChainToChainAln> &alns = searchResult.alnVec;
+        std::vector<unsigned int> mate(searchResult.qChainKeys.size(), UINT_MAX);
+        for (unsigned int i : b) {
+            mate[alns[i].qPool] = alns[i].dbPool;
+        }
+        for (const ChainCopies::Operator &qOp : qCopies->operators) {
+            for (const ChainCopies::Operator &dbOp : dbCopies->operators) {
+                size_t m = 0;
+                while (m < a.size() && mate[qOp.image[alns[a[m]].qPool]] == dbOp.image[alns[a[m]].dbPool]) {
+                    m++;
+                }
+                if (m == a.size()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Only one seed per class was refined. Drops results that are equivalent to a better one, and adds the
+    // equivalent mappings that use other chains of the query or of the target right after their result.
+    void addEquivalentMappings(std::vector<SeedResult> &results, std::vector<size_t> &order) const {
+        struct UsedChains {
+            std::vector<unsigned char> q, t;
+        };
+        const std::vector<ChainToChainAln> &alns = searchResult.alnVec;
+        std::vector<size_t> extended;
+        // results by the classes of their alignments, equivalent mappings have the same classes
+        std::map<cluster_t, std::vector<size_t>> byClasses;
+        for (size_t k : order) {
+            const cluster_t mapping = results[k].mapping;
+            std::vector<size_t> &sameClasses = byClasses[getClasses(mapping)];
+            bool known = false;
+            for (size_t i = 0; i < sameClasses.size() && !known; i++) {
+                known = isEquivalent(mapping, results[sameClasses[i]].mapping);
+            }
+            if (known) {
+                continue;
+            }
+            sameClasses.push_back(k);
+            extended.push_back(k);
+            std::vector<UsedChains> used;
+            auto use = [&](const cluster_t &m) {
+                used.emplace_back();
+                used.back().q.assign(searchResult.qChainKeys.size(), 0);
+                used.back().t.assign(searchResult.dbChainKeys.size(), 0);
+                for (unsigned int i : m) {
+                    used.back().q[alns[i].qPool] = 1;
+                    used.back().t[alns[i].dbPool] = 1;
+                }
+            };
+            use(mapping);
+            for (const ChainCopies::Operator &qOp : qCopies->operators) {
+                for (const ChainCopies::Operator &dbOp : dbCopies->operators) {
+                    bool overlap = false;
+                    for (size_t u = 0; u < used.size() && !overlap; u++) {
+                        bool qShared = false, tShared = false;
+                        for (size_t m = 0; m < mapping.size() && !(qShared && tShared); m++) {
+                            qShared |= used[u].q[qOp.image[alns[mapping[m]].qPool]] != 0;
+                            tShared |= used[u].t[dbOp.image[alns[mapping[m]].dbPool]] != 0;
+                        }
+                        overlap = qShared && tShared;
+                    }
+                    if (overlap) {
+                        continue;
+                    }
+                    SeedResult r;
+                    for (unsigned int i : mapping) {
+                        const size_t idx = findAlignment(searchResult.qChainKeys[qOp.image[alns[i].qPool]], searchResult.dbChainKeys[dbOp.image[alns[i].dbPool]]);
+                        if (idx == alns.size()) {
+                            break;
+                        }
+                        r.mapping.push_back((unsigned int) idx);
+                    }
+                    if (r.mapping.size() != mapping.size()) {
+                        continue;
+                    }
+                    std::sort(r.mapping.begin(), r.mapping.end());
+                    r.score = results[k].score;
+                    r.tr = compose(qOp.tr, compose(results[k].tr, inverse(dbOp.tr)));
+                    use(r.mapping);
+                    extended.push_back(results.size());
+                    results.push_back(std::move(r));
+                }
+            }
+        }
+        order.swap(extended);
+    }
+
     // appends the different mappings by descending TM-score, only the best one if single
     void findMappings(std::vector<AssignmentCandidate> &mappings, bool single) {
         prepare();
         std::vector<SeedResult> results;
-        std::vector<unsigned char> covered(searchResult.alnVec.size(), 0);
+        std::vector<unsigned char> covered(classNum, 0);
         addSeeds(bestAlignments(std::vector<unsigned char>(numQ, 1), std::vector<unsigned char>(numT, 1), covered), results, covered);
         if (chainTmThr > 0.0f) {
             seedBadChains(results, covered);
@@ -1071,6 +1486,9 @@ private:
             }
         }
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return results[a].score > results[b].score; });
+        if (hasSymmetry() && !single) {
+            addEquivalentMappings(results, order);
+        }
         std::set<cluster_t> seen;
         for (size_t k : order) {
             if (!seen.insert(results[k].mapping).second) {
@@ -1080,6 +1498,9 @@ private:
             c.mapping = std::move(results[k].mapping);
             c.tr = results[k].tr;
             c.hasTransform = true;
+            if (!classOf.empty()) {
+                c.classes = getClasses(c.mapping);
+            }
             mappings.push_back(std::move(c));
             if (single) {
                 break;
@@ -1257,6 +1678,20 @@ public:
         if (searchResult.matchRuns.size() < (size_t) (1 + extra)) {
             searchResult.matchRuns.resize(1 + extra);
         }
+        const size_t lineNum = alns.size();
+        qCopies.clear();
+        dbCopies.clear();
+        // the lines to superpose, and for the others the line in firstLines that they are a copy of
+        std::vector<size_t> firstLines;
+        std::vector<unsigned int> copyOf;
+        if (lineNum >= MIN_ALNS_FOR_COPIES) {
+            qCopies.find(searchResult.qCa);
+            dbCopies.find(searchResult.dbCa);
+            findCopiedLines(begin, lineNum, 1 + extra, getDbIdx, firstLines, copyOf);
+        } else {
+            firstLines.resize(lineNum);
+            std::iota(firstLines.begin(), firstLines.end(), 0);
+        }
 #pragma omp parallel num_threads(1 + extra) if (extra > 0)
         {
             unsigned int workerIdx = 0;
@@ -1267,7 +1702,8 @@ public:
             std::vector<unsigned int> &runs = searchResult.matchRuns[workerIdx];
             unsigned int currQIdx = UINT_MAX;
 #pragma omp for schedule(dynamic, 16)
-            for (size_t i = 0; i < alns.size(); i++) {
+            for (size_t n = 0; n < firstLines.size(); n++) {
+                const size_t i = firstLines[n];
                 const AlnLine &line = begin[i];
                 ChainToChainAln &aln = alns[i];
                 aln.matches = 0;
@@ -1295,6 +1731,13 @@ public:
                 aln.runStart = runs.size();
                 aln.matches = appendMatchRuns(res, runs);
                 aln.runCount = (unsigned int) (runs.size() - aln.runStart);
+            }
+#pragma omp for schedule(static)
+            for (size_t i = 0; i < copyOf.size(); i++) {
+                const size_t first = firstLines[copyOf[i]];
+                if (first != i && alns[first].matches > 0) {
+                    alns[i] = copyAlignment(alns[first], begin[i], qChainKeys[begin[i].qIdx], getDbIdx(begin[i].dbChainKey));
+                }
             }
         }
         releaseSpareThreads(extra);
@@ -1328,6 +1771,7 @@ public:
     std::vector<AssignmentCandidate> getCandidates(const SearchResult &searchResult, float chainTmThr, int covMode) {
         ChainAssigner chainAssigner(searchResult, minAssignedChainsRatio, threads, minAlignedChains);
         chainAssigner.setChainTmSeeding(chainTmThr, covMode);
+        chainAssigner.setCopies(qCopies, dbCopies);
         std::vector<AssignmentCandidate> candidates = chainAssigner.getMappings();
         chainAssigner.refineTransforms(candidates);
         return candidates;
@@ -1360,6 +1804,7 @@ public:
 
     void getAssignments(const SearchResult &searchResult, std::vector<Assignment> &assignments) {
         ChainAssigner chainAssigner(searchResult, minAssignedChainsRatio, threads, minAlignedChains);
+        chainAssigner.setCopies(qCopies, dbCopies);
         for (const cluster_t &mapping : chainAssigner.selectDifferent(chainAssigner.getMappings())) {
             Assignment assignment;
             buildAssignment(searchResult, mapping, assignment);
@@ -1389,6 +1834,90 @@ private:
     unsigned int maxChainLen;
     unsigned int maxResLen;
     Coordinate16 caCoords;
+    // chain copies of the current complex pair, empty for small pairs
+    ChainCopies qCopies;
+    ChainCopies dbCopies;
+
+    // The same alignment between other copies of the two chains. TM-score and matches do not change, the
+    // superposition moves along with the chains.
+    ChainToChainAln copyAlignment(const ChainToChainAln &first, const AlnLine &line, unsigned int qChainKey, unsigned int dbPool) const {
+        ChainToChainAln aln = first;
+        aln.line = line.line;
+        aln.qChainKey = qChainKey;
+        aln.dbChainKey = line.dbChainKey;
+        aln.qPool = line.qIdx;
+        aln.dbPool = dbPool;
+        const RigidTransform moveQ = compose(qCopies.fromShape[aln.qPool], inverse(qCopies.fromShape[first.qPool]));
+        const RigidTransform moveDb = compose(dbCopies.fromShape[first.dbPool], inverse(dbCopies.fromShape[aln.dbPool]));
+        aln.superposition = compose(compose(moveQ, first.superposition), moveDb);
+        return aln;
+    }
+
+    // Finds the lines with the same alignment between copies of the same two chains. firstLines gets the
+    // first line of every such group and copyOf the group of every line.
+    template <typename GetDbIdx>
+    void findCopiedLines(const AlnLine *lines, size_t lineNum, int threadNum, const GetDbIdx &getDbIdx,
+                         std::vector<size_t> &firstLines, std::vector<unsigned int> &copyOf) const {
+        struct Shard {
+            std::mutex mutex;
+            // group number in the shard by the two chain shapes and the alignment
+            std::unordered_map<std::string, unsigned int> groups;
+            std::vector<size_t> firstLine;
+        };
+        const size_t SHARDS = 256;
+        std::vector<Shard> shards(SHARDS);
+        copyOf.resize(lineNum);
+#pragma omp parallel num_threads(threadNum) if (threadNum > 1)
+        {
+            std::string key;
+#pragma omp for schedule(static)
+            for (size_t i = 0; i < lineNum; i++) {
+                const unsigned int shapes[2] = {qCopies.shape[lines[i].qIdx], dbCopies.shape[getDbIdx(lines[i].dbChainKey)]};
+                key.assign((const char *) shapes, sizeof(shapes));
+                // the positions, lengths and backtrace are the columns 5 to 11
+                const char *start = lines[i].line;
+                const char *end = start;
+                const char *limit = start + MAX_ALN_LINE_LEN - 1;
+                int column = 0;
+                for (; end < limit && *end != '\n' && *end != '\0'; end++) {
+                    if (*end == '\t') {
+                        column++;
+                        if (column == 4) {
+                            start = end + 1;
+                        } else if (column == 11) {
+                            break;
+                        }
+                    }
+                }
+                key.append(start, end);
+                const size_t shardIdx = std::hash<std::string>()(key) % SHARDS;
+                Shard &shard = shards[shardIdx];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                const unsigned int group = shard.groups.emplace(key, (unsigned int) shard.groups.size()).first->second;
+                if (group == shard.firstLine.size()) {
+                    shard.firstLine.push_back(i);
+                } else {
+                    shard.firstLine[group] = std::min(shard.firstLine[group], i);
+                }
+                copyOf[i] = (unsigned int) (group * SHARDS + shardIdx);
+            }
+        }
+        // number the groups by their first line
+        for (size_t s = 0; s < SHARDS; s++) {
+            firstLines.insert(firstLines.end(), shards[s].firstLine.begin(), shards[s].firstLine.end());
+        }
+        std::sort(firstLines.begin(), firstLines.end());
+        for (size_t s = 0; s < SHARDS; s++) {
+            for (size_t g = 0; g < shards[s].firstLine.size(); g++) {
+                size_t &first = shards[s].firstLine[g];
+                first = std::lower_bound(firstLines.begin(), firstLines.end(), first) - firstLines.begin();
+            }
+        }
+#pragma omp parallel for schedule(static) num_threads(threadNum) if (threadNum > 1)
+        for (size_t i = 0; i < lineNum; i++) {
+            copyOf[i] = (unsigned int) shards[copyOf[i] % SHARDS].firstLine[copyOf[i] / SHARDS];
+        }
+    }
 
     static unsigned int getResidueLength(IndexReader *dbr, const std::vector<unsigned int> &chainKeys) {
         unsigned int residueLen = 0;
@@ -1877,6 +2406,20 @@ static void filterComplexPair(
         keptT.push_back(std::move(t));
         return true;
     };
+    // The mappings of a symmetric complex pair are often variants of each other that only differ in a few
+    // chains. If one did not pass with its final TM-score, its variants are not scored.
+    std::vector<size_t> failed;
+    auto isVariantOfFailed = [&](size_t c) {
+        const cluster_t &a = candidates[c].classes;
+        for (size_t f : failed) {
+            const cluster_t &b = candidates[f].classes;
+            const size_t shared = countShared(a, b, a.size());
+            if (!a.empty() && shared >= MIN_VARIANT_SHARE * std::max(a.size(), b.size())) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::vector<unsigned int> q, t;
     bool bestTried = false;
     for (size_t c = 0; c < candidates.size(); c++) {
@@ -1892,7 +2435,12 @@ static void filterComplexPair(
             continue;
         }
         bestTried |= (c == 0);
-        scoreAndFilter(candidates[c].mapping);
+        if (isVariantOfFailed(c)) {
+            continue;
+        }
+        if (!scoreAndFilter(candidates[c].mapping)) {
+            failed.push_back(c);
+        }
     }
     if (keptQ.empty() && !bestTried) {
         scoreAndFilter(candidates[0].mapping);
