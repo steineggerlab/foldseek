@@ -32,9 +32,10 @@ typedef std::pair<unsigned int, unsigned int> chainToResidue;
 struct ChainToChainAln {
     // alignment record in the alignment database
     const char *line;
-    // the (qPos, dbPos, length) triples of consecutive matches are SearchResult::matchRuns[runStart, runStart + runCount)
+    // the (qPos, dbPos, length) triples of consecutive matches are matchRuns[runPool][runStart, runStart + runCount)
     size_t runStart;
     unsigned int runCount;
+    unsigned int runPool;
     unsigned int qChainKey;
     unsigned int dbChainKey;
     unsigned int qPool;

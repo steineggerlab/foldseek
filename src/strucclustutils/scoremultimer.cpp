@@ -14,6 +14,8 @@
 #include <map>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <unordered_map>
 
@@ -47,8 +49,8 @@ struct SearchResult {
     std::vector<ChainToChainAln> alnVec;
     std::vector<CaPool> qCa;
     std::vector<CaPool> dbCa;
-    // matched residues of the alignments
-    std::vector<unsigned int> matchRuns;
+    // matched residues of the alignments, one pool per thread that computed them
+    std::vector<std::vector<unsigned int>> matchRuns;
 
     void standardize(int MonomerIncludeMode) {
         if (dbResidueLen == 0)
@@ -80,7 +82,9 @@ struct SearchResult {
 
     void clear() {
         clearAndRelease(alnVec);
-        clearAndRelease(matchRuns);
+        for (size_t i = 0; i < matchRuns.size(); i++) {
+            clearAndRelease(matchRuns[i]);
+        }
         qCa.clear();
         dbCa.clear();
         qChainKeys.clear();
@@ -203,7 +207,7 @@ struct Assignment {
         const CaPool &t = searchResult.dbCa[aln.dbPool];
         const float *qCa = q.xyz.data();
         const float *dbCa = t.xyz.data();
-        const unsigned int *runs = searchResult.matchRuns.data() + aln.runStart;
+        const unsigned int *runs = searchResult.matchRuns[aln.runPool].data() + aln.runStart;
         for (unsigned int k = 0; k < aln.runCount; k += 3) {
             const float *qRun = qCa + runs[k];
             const float *dbRun = dbCa + runs[k + 1];
@@ -748,16 +752,34 @@ private:
     }
 };
 
+// Threads that have no query complex left to work on. The others claim them for nested loops, so there
+// are never more running threads than --threads.
+static std::atomic<int> spareThreads(0);
+
+static int claimSpareThreads(int want) {
+    int avail = spareThreads.load();
+    while (want > 0 && avail > 0) {
+        const int take = std::min(want, avail);
+        if (spareThreads.compare_exchange_weak(avail, avail - take)) {
+            return take;
+        }
+    }
+    return 0;
+}
+
+static void releaseSpareThreads(int n) {
+    if (n > 0) {
+        spareThreads += n;
+    }
+}
+
 class ComplexScorer {
 public:
-    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode)
-        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode)  {
+    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode, int threads)
+        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode), threads(threads) {
         maxChainLen = std::max(q3diDbr->sequenceReader->getMaxSeqLen()+1, t3diDbr->sequenceReader->getMaxSeqLen()+1);
         maxResLen = maxChainLen * 2;
-        tmAligner = new TMaligner(maxResLen, false, true, false);
-    }
-    ~ComplexScorer() {
-        delete tmAligner;
+        prepareAligners(1);
     }
 
     // computes the superpositions of the alignments [begin, end) between a query and a target complex
@@ -800,40 +822,57 @@ public:
 
         std::vector<ChainToChainAln> &alns = searchResult.alnVec;
         alns.resize(end - begin);
-        unsigned int currQIdx = UINT_MAX;
-        for (size_t i = 0; i < alns.size(); i++) {
-            const AlnLine &line = begin[i];
-            ChainToChainAln &aln = alns[i];
-            aln.matches = 0;
-            const Matcher::result_t res = parseAlignmentLine(line.line);
-            // alignments without a backtrace can not be used
-            if (res.backtrace.empty()) {
-                continue;
-            }
-            aln.line = line.line;
-            aln.qChainKey = qChainKeys[line.qIdx];
-            aln.dbChainKey = line.dbChainKey;
-            aln.qPool = line.qIdx;
-            aln.dbPool = getDbIdx(line.dbChainKey);
-            aln.label = INITIALIZED_LABEL;
-            float *qCa = searchResult.qCa[aln.qPool].xyz.data();
-            float *dbCa = searchResult.dbCa[aln.dbPool].xyz.data();
-            if (currQIdx != line.qIdx) {
-                tmAligner->initQuery(qCa, &qCa[res.qLen], &qCa[res.qLen * 2], NULL, res.qLen);
-                currQIdx = line.qIdx;
-            }
-            const TMaligner::TMscoreResult tmResult = tmAligner->computeTMscore(dbCa, &dbCa[res.dbLen], &dbCa[res.dbLen * 2], res.dbLen, res.qStartPos, res.dbStartPos, res.backtrace, res.qLen);
-            aln.tmScore = (float) tmResult.tmscore;
-            for (int k = 0; k < 9; k++) {
-                aln.superposition[k] = tmResult.u[k / 3][k % 3];
-            }
-            for (int k = 0; k < 3; k++) {
-                aln.superposition[9 + k] = tmResult.t[k];
-            }
-            aln.runStart = searchResult.matchRuns.size();
-            aln.matches = appendMatchRuns(res, searchResult.matchRuns);
-            aln.runCount = (unsigned int) (searchResult.matchRuns.size() - aln.runStart);
+        const int extra = claimSpareThreads((int) std::min((size_t) threads, alns.size()) - 1);
+        prepareAligners(1 + extra);
+        if (searchResult.matchRuns.size() < (size_t) (1 + extra)) {
+            searchResult.matchRuns.resize(1 + extra);
         }
+#pragma omp parallel num_threads(1 + extra) if (extra > 0)
+        {
+            unsigned int workerIdx = 0;
+#ifdef OPENMP
+            workerIdx = extra > 0 ? omp_get_thread_num() : 0;
+#endif
+            TMaligner &aligner = *aligners[workerIdx];
+            std::vector<unsigned int> &runs = searchResult.matchRuns[workerIdx];
+            unsigned int currQIdx = UINT_MAX;
+#pragma omp for schedule(dynamic, 16)
+            for (size_t i = 0; i < alns.size(); i++) {
+                const AlnLine &line = begin[i];
+                ChainToChainAln &aln = alns[i];
+                aln.matches = 0;
+                const Matcher::result_t res = parseAlignmentLine(line.line);
+                // alignments without a backtrace can not be used
+                if (res.backtrace.empty()) {
+                    continue;
+                }
+                aln.line = line.line;
+                aln.qChainKey = qChainKeys[line.qIdx];
+                aln.dbChainKey = line.dbChainKey;
+                aln.qPool = line.qIdx;
+                aln.dbPool = getDbIdx(line.dbChainKey);
+                aln.label = INITIALIZED_LABEL;
+                float *qCa = searchResult.qCa[aln.qPool].xyz.data();
+                float *dbCa = searchResult.dbCa[aln.dbPool].xyz.data();
+                if (currQIdx != line.qIdx) {
+                    aligner.initQuery(qCa, &qCa[res.qLen], &qCa[res.qLen * 2], NULL, res.qLen);
+                    currQIdx = line.qIdx;
+                }
+                const TMaligner::TMscoreResult tmResult = aligner.computeTMscore(dbCa, &dbCa[res.dbLen], &dbCa[res.dbLen * 2], res.dbLen, res.qStartPos, res.dbStartPos, res.backtrace, res.qLen);
+                aln.tmScore = (float) tmResult.tmscore;
+                for (int k = 0; k < 9; k++) {
+                    aln.superposition[k] = tmResult.u[k / 3][k % 3];
+                }
+                for (int k = 0; k < 3; k++) {
+                    aln.superposition[9 + k] = tmResult.t[k];
+                }
+                aln.runPool = workerIdx;
+                aln.runStart = runs.size();
+                aln.matches = appendMatchRuns(res, runs);
+                aln.runCount = (unsigned int) (runs.size() - aln.runStart);
+            }
+        }
+        releaseSpareThreads(extra);
 
         alns.erase(std::remove_if(alns.begin(), alns.end(), [](const ChainToChainAln &aln) { return aln.matches == 0; }), alns.end());
         // only the first alignment between two chains is used
@@ -850,32 +889,51 @@ public:
 
     void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates) {
         // an assignment can not match more residues than the smaller complex has
-        const unsigned int needed = std::min(searchResult.qResidueLen, searchResult.dbResidueLen) + maxChainLen;
-        if (maxResLen < needed) {
-            delete tmAligner;
-            maxResLen = needed;
-            tmAligner = new TMaligner(maxResLen, false, true, false);
-        }
+        maxResLen = std::max(maxResLen, std::min(searchResult.qResidueLen, searchResult.dbResidueLen) + maxChainLen);
         finalClusters.clear();
         DBSCANCluster dbscanCluster(searchResult, finalClusters, minAssignedChainsRatio);
         if (!dbscanCluster.getAlnClusters()) {
             finalClusters.clear();
             return;
         }
-        for (auto &cluster : finalClusters) {
-            Assignment assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
-            for (auto alnIdx : cluster) {
-                assignment.appendChainToChainAln(searchResult, searchResult.alnVec[alnIdx]);
+        std::vector<const cluster_t *> clusters;
+        for (const cluster_t &cluster : finalClusters) {
+            clusters.push_back(&cluster);
+        }
+        std::vector<Assignment> results(clusters.size());
+        std::vector<char> scored(clusters.size(), 0);
+        const int extra = claimSpareThreads((int) std::min((size_t) threads, clusters.size()) - 1);
+        prepareAligners(1 + extra);
+#pragma omp parallel num_threads(1 + extra) if (extra > 0)
+        {
+            unsigned int workerIdx = 0;
+#ifdef OPENMP
+            workerIdx = extra > 0 ? omp_get_thread_num() : 0;
+#endif
+            TMaligner &aligner = *aligners[workerIdx];
+#pragma omp for schedule(dynamic, 1)
+            for (size_t i = 0; i < clusters.size(); i++) {
+                Assignment &assignment = results[i];
+                assignment = Assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
+                for (auto alnIdx : *clusters[i]) {
+                    assignment.appendChainToChainAln(searchResult, searchResult.alnVec[alnIdx]);
+                }
+                // matches==0 ? skip
+                scored[i] = assignment.getTmScore(aligner);
+                if (!scored[i]) {
+                    continue;
+                }
+                assignment.updateResultToWriteLines();
+                if (!keepCoordinates) {
+                    assignment.releaseCoordinates();
+                }
             }
-            // matches==0 ? skip
-            if (!assignment.getTmScore(*tmAligner)) {
-                continue;
+        }
+        releaseSpareThreads(extra);
+        for (size_t i = 0; i < clusters.size(); i++) {
+            if (scored[i]) {
+                assignments.emplace_back(std::move(results[i]));
             }
-            assignment.updateResultToWriteLines();
-            if (!keepCoordinates) {
-                assignment.releaseCoordinates();
-            }
-            assignments.emplace_back(std::move(assignment));
         }
         finalClusters.clear();
     }
@@ -888,11 +946,24 @@ private:
     const unsigned int thread_idx;
     const float minAssignedChainsRatio;
     const int monomerIncludeMode;
-    TMaligner *tmAligner;
+    const int threads;
+    // the first one belongs to this thread, the others to the spare threads it claims
+    std::vector<std::unique_ptr<TMaligner>> aligners;
+    unsigned int alignerLen = 0;
     unsigned int maxChainLen;
     unsigned int maxResLen;
     Coordinate16 caCoords;
     std::set<cluster_t> finalClusters;
+
+    void prepareAligners(size_t count) {
+        if (alignerLen < maxResLen) {
+            aligners.clear();
+            alignerLen = maxResLen;
+        }
+        while (aligners.size() < count) {
+            aligners.emplace_back(new TMaligner(alignerLen, false, true, false));
+        }
+    }
 
     static unsigned int getResidueLength(IndexReader *dbr, const std::vector<unsigned int> &chainKeys) {
         unsigned int residueLen = 0;
@@ -1484,7 +1555,11 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
     }
     // Filter when multimercluster OR filtering paramters are set by user.
     const bool useFilter = (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0);
+    spareThreads = 0;
     Debug::Progress progress(qComplexIndices.size());
+#ifdef OPENMP
+    omp_set_max_active_levels(2);
+#endif
 
 #pragma omp parallel
     {
@@ -1497,8 +1572,8 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
         SearchResult searchResult;
         std::vector<Assignment> assignments;
         std::map<unsigned int, const Assignment *> tCompBestAssignment;
-        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode);
-#pragma omp for schedule(dynamic, 1)
+        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode, par.threads);
+#pragma omp for schedule(dynamic, 1) nowait
         // for each q complex
         for (size_t qCompIdx = 0; qCompIdx < qComplexIndices.size(); qCompIdx++) {
             std::vector<unsigned int> &qChainKeys = qComplexIdToChainKeysMap.at(qComplexIndices[qCompIdx]);
@@ -1573,6 +1648,7 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
             tCompBestAssignment.clear();
             progress.updateProgress();
         }
+        releaseSpareThreads(1);
     }
     alnDbr.close();
     delete t3DiDbr;
