@@ -12,6 +12,9 @@
 #include "FileUtil.h"
 #include "LDDT.h"
 #include <map>
+#include <algorithm>
+#include <array>
+#include <cstdint>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -68,6 +71,77 @@ struct SearchResult {
         dbChainKeys.clear();
     }
 };
+
+static inline float lddtDist2(const float *a, const float *b) {
+    float D2 = 0;
+    for (int i = 0; i < 3; i++) {
+        D2 += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    return D2;
+}
+
+// lDDT of an alignment without gaps. Only looks at residue pairs in neighbouring grid cells, LDDTCalculator
+// needs memory for all residue pairs.
+static LDDTCalculator::LDDTScoreResult computeUngappedLddtSparse(unsigned int len, const float *qx, const float *qy, const float *qz,
+                                                                  const float *tx, const float *ty, const float *tz) {
+    std::vector<float> qBuf((size_t) len * 3), tBuf((size_t) len * 3);
+    std::vector<float *> qRows(len), tRows(len);
+    for (unsigned int i = 0; i < len; i++) {
+        qBuf[i * 3] = qx[i]; qBuf[i * 3 + 1] = qy[i]; qBuf[i * 3 + 2] = qz[i];
+        tBuf[i * 3] = tx[i]; tBuf[i * 3 + 1] = ty[i]; tBuf[i * 3 + 2] = tz[i];
+        qRows[i] = &qBuf[i * 3];
+        tRows[i] = &tBuf[i * 3];
+    }
+    float **queryCoordinates = qRows.data();
+    LDDTCalculator::Grid grid(queryCoordinates, len);
+
+    // The grid cell is as wide as the cutoff, so every pair within the cutoff lies in the same or an adjacent cell.
+    // Each unordered pair is visited once: the same cell plus 13 of the 26 neighbours.
+    const int DIR = 14;
+    const int dx[DIR] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+    const int dy[DIR] = {0, 1, 1, 1, 0, 0, 0, -1, -1, -1, 1, 1, 1, 0};
+    const int dz[DIR] = {0, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1};
+    std::vector<float> reduceScore(std::max(1u, len), 0.0f);
+    std::vector<unsigned int> pairNum(len, 0);
+    std::vector<char> visited(grid.box_index.size(), 0);
+    for (unsigned int alignIdx = 0; alignIdx < len; alignIdx++) {
+        std::tuple<int, int, int> boxCoord = grid.getGridCoordinates(qRows[alignIdx]);
+        const size_t boxIdx = grid.getBoxIndex(boxCoord);
+        if (visited[boxIdx]) {
+            continue;
+        }
+        visited[boxIdx] = 1;
+        std::pair<size_t, size_t> boxMembers = grid.box_index[boxIdx].second;
+        for (size_t i = boxMembers.first; i < boxMembers.second; i++) {
+            int q1 = grid.box[i].second;
+            for (int dir = 0; dir < DIR; dir++) {
+                std::tuple<int, int, int> key = std::make_tuple(std::get<0>(boxCoord) + dx[dir],
+                                                                std::get<1>(boxCoord) + dy[dir],
+                                                                std::get<2>(boxCoord) + dz[dir]);
+                std::pair<size_t, size_t> primeMembers = grid.getBoxMemberRange(key);
+                for (size_t i2 = (dir == 0) ? i + 1 : primeMembers.first; i2 < primeMembers.second; i2++) {
+                    int q2 = grid.box[i2].second;
+                    const float dist2 = lddtDist2(qRows[q1], qRows[q2]);
+                    if (q1 == q2 || dist2 >= LDDTCalculator::CUTOFF_SQUARED) {
+                        continue;
+                    }
+                    const float distance = sqrt(dist2);
+                    const float distSub = sqrt(lddtDist2(tRows[q1], tRows[q2]));
+                    float d_l = std::abs(distance - distSub);
+                    float score = 0.25 * ((d_l < 0.5) + (d_l < 1.0) + (d_l < 2.0) + (d_l < 4.0));
+                    reduceScore[q1] += score;
+                    reduceScore[q2] += score;
+                    pairNum[q1]++;
+                    pairNum[q2]++;
+                }
+            }
+        }
+    }
+    for (unsigned int idx = 0; idx < len; idx++) {
+        reduceScore[idx] *= (pairNum[idx] != 0) ? 1.0f / pairNum[idx] : LDDTCalculator::INF;
+    }
+    return LDDTCalculator::LDDTScoreResult(reduceScore.data(), len);
+}
 
 // compute complex tm score
 // carrying final output lines
@@ -752,43 +826,65 @@ public:
 
     void computeInterfaceRegion()
     {
-        float threshold = INTERFACE_THRESHOLD;
-        float d2 = threshold * threshold;
-        Coordinate16 coords, coords2;
-
+        const float d2 = INTERFACE_THRESHOLD * INTERFACE_THRESHOLD;
+        // a bit wider than the threshold, so residues in contact are in the same or in neighbouring cells
+        const float cellSize = INTERFACE_THRESHOLD + 1.0f;
+        const int64_t cellOffset = 1 << 20;
+        struct Residue {
+            // x, y and z of the grid cell in 21 bits each
+            int64_t cell;
+            unsigned int chain;
+            unsigned int res;
+            float x, y, z;
+        };
+        size_t residueNum = 0;
+        for (const unsigned int chainKey : qChainKeys_) {
+            residueNum += qDbr_->sequenceReader->getSeqLen(qDbr_->sequenceReader->getId(chainKey));
+        }
+        std::vector<Residue> residues;
+        residues.reserve(residueNum);
+        Coordinate16 coords;
         for (size_t chainIdx = 0; chainIdx < qChainKeys_.size(); chainIdx++) {
-            unsigned int chainKey = qChainKeys_[chainIdx];
+            const unsigned int chainKey = qChainKeys_[chainIdx];
             qChainKeyTochainIdx_[chainKey] = chainIdx;
-
-            unsigned int chainDbId = qDbr_->sequenceReader->getId(chainKey);
-            char *cadata = qStructDbr_->getData(chainDbId, thread_idx);
-            size_t caLength = qStructDbr_->getEntryLen(chainDbId);
-            size_t chainLen = qDbr_->sequenceReader->getSeqLen(chainDbId);
-            float *chainData = coords.read(cadata, chainLen, caLength);
-
-            for (size_t chainIdx2 = 0; chainIdx2 < qChainKeys_.size(); chainIdx2++) {
-                if (chainIdx == chainIdx2) continue;
-
-                unsigned int chainKey2 = qChainKeys_[chainIdx2];
-                unsigned int chainDbId2 = qDbr_->sequenceReader->getId(chainKey2);
-                char *cadata2 = qStructDbr_->getData(chainDbId2, thread_idx);
-                size_t caLength2 = qStructDbr_->getEntryLen(chainDbId2);
-                size_t chainLen2 = qDbr_->sequenceReader->getSeqLen(chainDbId2);
-                float *chainData2 = coords2.read(cadata2, chainLen2, caLength2);
-
-                for (size_t res1 = 0; res1 < chainLen; res1++) {
-                    for (size_t res2 = 0; res2 < chainLen2; res2++) {
-                        float dist = BasicFunction::dist(
-                            chainData[res1], chainData[chainLen + res1], chainData[2 * chainLen + res1],
-                            chainData2[res2], chainData2[chainLen2 + res2], chainData2[2 * chainLen2 + res2]
-                        );
-                        if (dist < d2) {
-                            qInterfaceVec_[chainIdx].push_back(res1);
-                            break;
+            const unsigned int chainDbId = qDbr_->sequenceReader->getId(chainKey);
+            const size_t chainLen = qDbr_->sequenceReader->getSeqLen(chainDbId);
+            const float *ca = coords.read(qStructDbr_->getData(chainDbId, thread_idx), chainLen, qStructDbr_->getEntryLen(chainDbId));
+            for (size_t res = 0; res < chainLen; res++) {
+                const float x = ca[res], y = ca[chainLen + res], z = ca[2 * chainLen + res];
+                int64_t cell = 0;
+                for (const float v : {x, y, z}) {
+                    cell = (cell << 21) + (int64_t) std::floor(v / cellSize) + cellOffset;
+                }
+                residues.push_back({cell, (unsigned int) chainIdx, (unsigned int) res, x, y, z});
+            }
+        }
+        std::sort(residues.begin(), residues.end(), [](const Residue &a, const Residue &b) { return a.cell < b.cell; });
+        // (chain, other chain, residue) of the contacts
+        std::vector<std::array<unsigned int, 3>> contacts;
+        typedef std::vector<Residue>::const_iterator ResidueIt;
+        for (ResidueIt begin = residues.begin(), end; begin != residues.end(); begin = end) {
+            end = std::find_if(begin, residues.cend(), [begin](const Residue &r) { return r.cell != begin->cell; });
+            for (int64_t dx = -1; dx <= 1; dx++) {
+                for (int64_t dy = -1; dy <= 1; dy++) {
+                    // the three neighbouring cells in z are consecutive
+                    const int64_t middle = begin->cell + dx * (1LL << 42) + dy * (1LL << 21);
+                    ResidueIt other = std::lower_bound(residues.cbegin(), residues.cend(), middle - 1, [](const Residue &r, int64_t cell) { return r.cell < cell; });
+                    for (; other != residues.end() && other->cell <= middle + 1; ++other) {
+                        for (ResidueIt r = begin; r != end; ++r) {
+                            if (r->chain != other->chain && BasicFunction::dist(r->x, r->y, r->z, other->x, other->y, other->z) < d2) {
+                                contacts.push_back({{r->chain, other->chain, r->res}});
+                            }
                         }
                     }
                 }
             }
+        }
+        // the residues of a chain are grouped by the other chain, the lDDT below depends on this order
+        std::sort(contacts.begin(), contacts.end());
+        contacts.erase(std::unique(contacts.begin(), contacts.end()), contacts.end());
+        for (const std::array<unsigned int, 3> &contact : contacts) {
+            qInterfaceVec_[contact[0]].push_back(contact[2]);
         }
     }
     void filterAssignment(
@@ -1049,10 +1145,7 @@ public:
             }
             unsigned int intAlnLen = dbIntVecX.size();
             if (intAlnLen > 0) {
-                std::string alnbt(intAlnLen, 'M');
-                LDDTCalculator lddtcalculator(intAlnLen+1, intAlnLen+1);
-                lddtcalculator.initQuery(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0]);
-                LDDTCalculator::LDDTScoreResult lddtres = lddtcalculator.computeLDDTScore(intAlnLen, 0, 0, alnbt, &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
+                LDDTCalculator::LDDTScoreResult lddtres = computeUngappedLddtSparse(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0], &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
                 interfaceLddt = lddtres.avgLddtScore * lddtres.scoreLength / wholeIntLen;
                 if (std::isnan(interfaceLddt)) {
                     interfaceLddt = 0;
