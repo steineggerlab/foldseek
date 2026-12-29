@@ -17,6 +17,8 @@
 */
 
 #include "Kabsch.h"
+#include <unordered_map>
+#include <cstdint>
 #include "affineneedlemanwunsch.h"
 #include "basic_fun.h"
 
@@ -394,23 +396,291 @@ double TMscore8_search(Coordinates &r1, Coordinates &r2,
 }
 
 
+// Residue sets that a search already superposed, with the earliest iteration it did so.
+typedef std::unordered_map<uint64_t, int> VisitedCuts;
+
+static uint64_t hashCut(const int *i_ali, int n_cut)
+{
+    // sum of the mixed residue numbers, does not wait for the previous residue
+    uint64_t h = 0x9E3779B97F4A7C15ULL * (uint64_t)n_cut;
+    for (int k = 0; k < n_cut; k++)
+    {
+        uint64_t x = ((uint64_t)i_ali[k] + 1) * 0xD6E8FEB86659FD93ULL;
+        x ^= x >> 32;
+        h += x * 0x9E3779B97F4A7C15ULL;
+    }
+    return h;
+}
+
+// Centroids of consecutive blocks of aligned residues, to bound the distances in a block
+struct AlnBlocks
+{
+    static const int SIZE = 256;
+    // centroid of xtm, centroid of ytm, sum of the largest distances to the two centroids
+    std::vector<float> bounds;
+
+    AlnBlocks(const Coordinates &xtm, const Coordinates &ytm, int Lali)
+    {
+        // only used for long alignments
+        if (Lali <= 4 * SIZE) return;
+        bounds.reserve((size_t)(Lali / SIZE + 1) * 7);
+        for (int start = 0; start < Lali; start += SIZE)
+        {
+            const int end = std::min(start + SIZE, Lali);
+            const Coordinates *c[2] = {&xtm, &ytm};
+            float radius = 0;
+            for (int s = 0; s < 2; s++)
+            {
+                double x = 0, y = 0, z = 0;
+                for (int i = start; i < end; i++)
+                {
+                    x += c[s]->x[i];
+                    y += c[s]->y[i];
+                    z += c[s]->z[i];
+                }
+                x /= end - start;
+                y /= end - start;
+                z /= end - start;
+                double maxDist = 0;
+                for (int i = start; i < end; i++)
+                {
+                    const double dx = c[s]->x[i] - x, dy = c[s]->y[i] - y, dz = c[s]->z[i] - z;
+                    maxDist = std::max(maxDist, dx * dx + dy * dy + dz * dz);
+                }
+                radius += (float) sqrt(maxDist);
+                bounds.push_back((float) x);
+                bounds.push_back((float) y);
+                bounds.push_back((float) z);
+            }
+            // margin against rounding
+            bounds.push_back(radius * 1.001f + 0.05f);
+        }
+    }
+};
+
+// do_rotation() and score_fun8() of a long alignment in one pass, with the same operations in the same
+// order. Blocks without a residue pair in reach are left out. If the score can not be higher than
+// score_max, only the residues within d are collected and score1 is set to -1.
+// blocks is NULL if the caller needs xt.
+static int rotate_score_fun8(Coordinates &xtm, Coordinates &ytm, Coordinates &xt, int Lali,
+                             float t[3], float u[3][3], float d, int i_ali[], float *score1,
+                             float score_d8, float d0, float * mem, const AlnBlocks *blocks, float score_max)
+{
+    if (blocks != NULL && blocks->bounds.empty() == false)
+    {
+        const int SIZE = AlnBlocks::SIZE;
+        const size_t blockNum = blocks->bounds.size() / 7;
+        const float d_cut = d*d;
+        const float d02 = d0*d0;
+        // smallest possible distance of the residue pairs of every block
+        float *minDist = mem + 2 * SIZE;
+        double maxScore = 0;
+        for (size_t b = 0; b < blockNum; b++)
+        {
+            const float *c = &blocks->bounds[b * 7];
+            const float dx = t[0] + u[0][0] * c[0] + u[0][1] * c[1] + u[0][2] * c[2] - c[3];
+            const float dy = t[1] + u[1][0] * c[0] + u[1][1] * c[1] + u[1][2] * c[2] - c[4];
+            const float dz = t[2] + u[2][0] * c[0] + u[2][1] * c[1] + u[2][2] * c[2] - c[5];
+            const float lower = sqrtf(dx * dx + dy * dy + dz * dz) - c[6];
+            minDist[b] = lower;
+            if (!(lower >= score_d8))
+            {
+                maxScore += (lower > 0) ? 1.0 / (1.0 + lower * lower / d02) : 1.0;
+            }
+        }
+        // the float sum of Lali terms can be off by a factor of Lali * 2^-24
+        maxScore *= SIZE * (1.0 + (Lali + 16.0) * 6e-8);
+        const bool needScore = !(maxScore < (double) score_max * Lali);
+        const float reach = needScore ? std::max(d, score_d8) : d;
+
+        simd_float vscore_d8_cut = simdf32_set(score_d8*score_d8);
+        simd_float vd02 = simdf32_set(d02);
+        simd_float one = simdf32_set(1.0f);
+        float *distArray = mem;
+        float *sumArray = mem + SIZE;
+        float score_sum = 0;
+        int n_cut = 0;
+        for (size_t b = 0; b < blockNum; b++)
+        {
+            if (minDist[b] >= reach) continue;
+            const int start = (int) b * SIZE;
+            const int len = std::min(SIZE, Lali - start);
+            Coordinates x, y;
+            x.x = &xtm.x[start]; x.y = &xtm.y[start]; x.z = &xtm.z[start];
+            y.x = &ytm.x[start]; y.y = &ytm.y[start]; y.z = &ytm.z[start];
+            BasicFunction::do_rotation(x, xt, len, t, u);
+            for (int i = 0; i < len; i += VECSIZE_FLOAT)
+            {
+                simd_float dx = simdf32_sub(simdf32_load(&xt.x[i]), simdf32_load(&y.x[i]));
+                simd_float dy = simdf32_sub(simdf32_load(&xt.y[i]), simdf32_load(&y.y[i]));
+                simd_float dz = simdf32_sub(simdf32_load(&xt.z[i]), simdf32_load(&y.z[i]));
+                dx = simdf32_mul(dx, dx);
+                dy = simdf32_mul(dy, dy);
+                dz = simdf32_mul(dz, dz);
+                simd_float di = simdf32_add(simdf32_add(dx, dy), dz);
+                simdf32_store(&distArray[i], di);
+                if (needScore)
+                {
+                    simd_float near = simdf32_lt(di, vscore_d8_cut);
+                    simd_float term = simdf32_div(one, simdf32_add(one, simdf32_div(di, vd02)));
+                    simdf32_store(&sumArray[i], (simd_float)simdi_and((simd_int) near, (simd_int) term));
+                }
+            }
+            if (!(minDist[b] >= d))
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    i_ali[n_cut] = start + i;
+                    n_cut += (distArray[i] < d_cut);
+                }
+            }
+            if (needScore)
+            {
+                for (int i = 0; i < len; i++)
+                {
+                    score_sum += sumArray[i];
+                }
+            }
+        }
+        if (n_cut >= 3)
+        {
+            *score1 = needScore ? score_sum / (float) Lali : -1;
+            return n_cut;
+        }
+        // too few pairs, score_fun8 relaxes the threshold
+    }
+    BasicFunction::do_rotation(xtm, xt, Lali, t, u);
+    return score_fun8(xt, ytm, Lali, d, i_ali, score1, Lali, score_d8, d0, mem);
+}
+
+// One start of TMscore8_search_standard: superposes the fragment of length L_frag at position i and
+// extends it iteratively. Updates score_max, t0 and u0 whenever a score is higher than score_max.
+static void TMscore8_search_standard_start(Coordinates &r1, Coordinates &r2,
+                                           Coordinates &xtm, Coordinates &ytm, Coordinates &xt, int Lali,
+                                           int L_frag, int i, int *k_ali, int *i_ali,
+                                           float local_d0_search, float score_d8, float d0, float * mem,
+                                           float &score_max, float t0[3], float u0[3][3],
+                                           VisitedCuts *visited, const AlnBlocks *blocks)
+{
+    int m, ka, k, n_cut;
+    float score, rmsd, d;
+    float t[3];
+    float u[3][3];
+    //iterative parameters
+    int n_it = 20;            //maximum number of iterations
+
+    //extract the fragment starting from position i
+    ka = 0;
+    for (k = 0; k<L_frag; k++)
+    {
+        int kk = k + i;
+        r1.x[k] = xtm.x[kk];
+        r1.y[k] = xtm.y[kk];
+        r1.z[k] = xtm.z[kk];
+
+        r2.x[k] = ytm.x[kk];
+        r2.y[k] = ytm.y[kk];
+        r2.z[k] = ytm.z[kk];
+
+        k_ali[ka] = kk;
+        ka++;
+    }
+    //extract rotation matrix based on the fragment
+    KabschFast(r1, r2, L_frag, &rmsd, t, u, mem);
+
+    //get subsegment of this fragment
+    d = local_d0_search - 1;
+    //n_cut = score_fun8_standard(xt, ytm, Lali, d, i_ali, &score,
+    //                            score_sum_method, score_d8, d0);
+    n_cut = rotate_score_fun8(xtm, ytm, xt, Lali, t, u, d, i_ali, &score,
+                              score_d8, d0, mem, blocks, score_max);
+
+    if (score>score_max)
+    {
+        score_max = score;
+
+        memcpy(t0, t, sizeof(t));
+        memcpy(u0, u, sizeof(u));
+    }
+
+    //try to extend the alignment iteratively
+    d = local_d0_search + 1;
+    for (int it = 0; it<n_it; it++)
+    {
+        // The iterations only depend on the residue set. If an earlier start came to the same set, and
+        // had as many iterations left, its scores are already compared to score_max.
+        if (visited != NULL)
+        {
+            std::pair<VisitedCuts::iterator, bool> cut = visited->emplace(hashCut(i_ali, n_cut), it);
+            if (cut.second == false)
+            {
+                if (cut.first->second <= it) break;
+                cut.first->second = it;
+            }
+        }
+        ka = 0;
+        for (k = 0; k<n_cut; k++)
+        {
+            m = i_ali[k];
+            r1.x[k] = xtm.x[m];
+            r1.y[k] = xtm.y[m];
+            r1.z[k] = xtm.z[m];
+
+            r2.x[k] = ytm.x[m];
+            r2.y[k] = ytm.y[m];
+            r2.z[k] = ytm.z[m];
+
+            k_ali[ka] = m;
+            ka++;
+        }
+        //extract rotation matrix based on the fragment
+        KabschFast(r1, r2, n_cut, &rmsd, t, u, mem);
+        n_cut = rotate_score_fun8(xtm, ytm, xt, Lali, t, u, d, i_ali, &score,
+                                  score_d8, d0, mem, blocks, score_max);
+        if (score>score_max)
+        {
+            score_max = score;
+
+            memcpy(t0, t, sizeof(t));
+            memcpy(u0, u, sizeof(u));
+        }
+
+        //check if it converges
+        if (n_cut == ka)
+        {
+            for (k = 0; k<n_cut; k++)
+            {
+                if (i_ali[k] != k_ali[k]) break;
+            }
+            if (k == n_cut) break;
+        }
+    } //for iteration
+}
+
+// best score and rotation of several starts
+struct StartsResult
+{
+    float score = -1;
+    float t[3];
+    float u[3][3];
+};
+
+// alignments at least this long search their starts in OpenMP tasks
+static const int TMSCORE8_SEARCH_TASK_MIN_LEN = 16384;
+// the starts are split into about this many blocks of tasks
+static const size_t TMSCORE8_SEARCH_TASK_BLOCKS = 128;
+
 double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
                                 Coordinates &xtm, Coordinates &ytm, Coordinates &xt, int Lali,
                                 float t0[3], float u0[3][3], int simplify_step,
                                 float *Rcomm, float local_d0_search, float score_d8, float d0, float * mem)
 {
-    int i, m;
-    float score_max, score, rmsd;
+    int i;
+    float score_max;
     const int kmax = Lali;
     // one int per aligned residue, too large for the stack of a thread for huge complexes
     std::vector<int> k_ali(kmax);
-    int ka, k;
-    float t[3];
-    float u[3][3];
-    float d;
 
-    //iterative parameters
-    int n_it = 20;            //maximum number of iterations
     int n_init_max = 6; //maximum number of different fragment length
     int L_ini[n_init_max];  //fragment lengths, Lali, Lali/2, Lali/4 ... 4
     int L_ini_min = 4;
@@ -436,10 +706,13 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
     score_max = -1;
     //find the maximum score starting from local structures superposition
     std::vector<int> i_ali(kmax);
-    int n_cut;
     int L_frag; //fragment length
     int iL_max; //maximum starting postion for the fragment
+    if (simplify_step != 1)
+        *Rcomm = 0;
 
+    // the fragment length and position of every start, in search order
+    std::vector<std::pair<int, int>> starts;
     for (i_init = 0; i_init<n_init; i_init++)
     {
         L_frag = L_ini[i_init];
@@ -448,98 +721,7 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
         i = 0;
         while (1)
         {
-            //extract the fragment starting from position i
-            ka = 0;
-            for (k = 0; k<L_frag; k++)
-            {
-                int kk = k + i;
-                r1.x[k] = xtm.x[kk];
-                r1.y[k] = xtm.y[kk];
-                r1.z[k] = xtm.z[kk];
-
-                r2.x[k] = ytm.x[kk];
-                r2.y[k] = ytm.y[kk];
-                r2.z[k] = ytm.z[kk];
-
-                k_ali[ka] = kk;
-                ka++;
-            }
-            //extract rotation matrix based on the fragment
-            KabschFast(r1, r2, L_frag, &rmsd, t, u, mem);
-            if (simplify_step != 1)
-                *Rcomm = 0;
-            BasicFunction::do_rotation(xtm, xt, Lali, t, u);
-
-            //get subsegment of this fragment
-            d = local_d0_search - 1;
-            //n_cut = score_fun8_standard(xt, ytm, Lali, d, i_ali, &score,
-            //                            score_sum_method, score_d8, d0);
-            n_cut = score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
-                             Lali, score_d8, d0, mem);
-
-            if (score>score_max)
-            {
-                score_max = score;
-
-                //save the rotation matrix
-                for (k = 0; k<3; k++)
-                {
-                    t0[k] = t[k];
-                    u0[k][0] = u[k][0];
-                    u0[k][1] = u[k][1];
-                    u0[k][2] = u[k][2];
-                }
-            }
-
-            //try to extend the alignment iteratively
-            d = local_d0_search + 1;
-            for (int it = 0; it<n_it; it++)
-            {
-                ka = 0;
-                for (k = 0; k<n_cut; k++)
-                {
-                    m = i_ali[k];
-                    r1.x[k] = xtm.x[m];
-                    r1.y[k] = xtm.y[m];
-                    r1.z[k] = xtm.z[m];
-
-                    r2.x[k] = ytm.x[m];
-                    r2.y[k] = ytm.y[m];
-                    r2.z[k] = ytm.z[m];
-
-                    k_ali[ka] = m;
-                    ka++;
-                }
-                //extract rotation matrix based on the fragment
-                KabschFast(r1, r2, n_cut, &rmsd, t, u, mem);
-                BasicFunction::do_rotation(xtm, xt, Lali, t, u);
-                n_cut = score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
-                                   Lali, score_d8, d0, mem);
-                if (score>score_max)
-                {
-                    score_max = score;
-
-                    //save the rotation matrix
-                    for (k = 0; k<3; k++)
-                    {
-                        t0[k] = t[k];
-                        u0[k][0] = u[k][0];
-                        u0[k][1] = u[k][1];
-                        u0[k][2] = u[k][2];
-                    }
-                }
-
-                //check if it converges
-                if (n_cut == ka)
-                {
-                    for (k = 0; k<n_cut; k++)
-                    {
-                        if (i_ali[k] != k_ali[k]) break;
-                    }
-                    if (k == n_cut) break;
-                }
-            } //for iteration
-
+            starts.emplace_back(L_frag, i);
             if (i<iL_max)
             {
                 i = i + simplify_step; //shift the fragment
@@ -549,6 +731,61 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
         }//while(1)
         //end of one fragment
     }//for(i_init
+
+    // The starts are independent. Blocks of consecutive starts keep their own best score and
+    // rotation, combining the blocks in order with the same comparison keeps the first best
+    // score like the serial search. The last start always runs on the caller's buffers, so they
+    // end up as after the serial search.
+    const AlnBlocks alnBlocks(xtm, ytm, Lali);
+    size_t serialFrom = 0;
+#ifdef OPENMP
+    if (Lali >= TMSCORE8_SEARCH_TASK_MIN_LEN && starts.size() > 1)
+    {
+        const size_t taskStarts = starts.size() - 1;
+        const size_t blockSize = std::max((size_t)1, (taskStarts + TMSCORE8_SEARCH_TASK_BLOCKS - 1) / TMSCORE8_SEARCH_TASK_BLOCKS);
+        const size_t blockNum = (taskStarts + blockSize - 1) / blockSize;
+        std::vector<StartsResult> blockResults(blockNum);
+        for (size_t block = 0; block < blockNum; block++)
+        {
+#pragma omp task firstprivate(block) shared(starts, alnBlocks, blockResults, xtm, ytm)
+            {
+                Coordinates blockR1(Lali), blockR2(Lali), blockXt(Lali);
+                std::vector<int> blockKAli(Lali), blockIAli(Lali);
+                float *blockMem = (float *) mem_align(ALIGN_FLOAT, 6 * (Lali + 2 * VECSIZE_FLOAT) * sizeof(float));
+                StartsResult best;
+                VisitedCuts visited;
+                const size_t blockEnd = std::min((block + 1) * blockSize, taskStarts);
+                for (size_t s = block * blockSize; s < blockEnd; s++)
+                {
+                    TMscore8_search_standard_start(blockR1, blockR2, xtm, ytm, blockXt, Lali,
+                                                   starts[s].first, starts[s].second, blockKAli.data(), blockIAli.data(),
+                                                   local_d0_search, score_d8, d0, blockMem, best.score, best.t, best.u, &visited, &alnBlocks);
+                }
+                blockResults[block] = best;
+                free(blockMem);
+            }
+        }
+#pragma omp taskwait
+        for (size_t block = 0; block < blockNum; block++)
+        {
+            const StartsResult &best = blockResults[block];
+            if (best.score > score_max)
+            {
+                score_max = best.score;
+                memcpy(t0, best.t, sizeof(best.t));
+                memcpy(u0, best.u, sizeof(best.u));
+            }
+        }
+        serialFrom = taskStarts;
+    }
+#endif
+    VisitedCuts visited;
+    for (size_t s = serialFrom; s < starts.size(); s++)
+    {
+        TMscore8_search_standard_start(r1, r2, xtm, ytm, xt, Lali, starts[s].first, starts[s].second, k_ali.data(), i_ali.data(),
+                                       local_d0_search, score_d8, d0, mem, score_max, t0, u0,
+                                       s + 1 < starts.size() ? &visited : NULL, s + 1 < starts.size() ? &alnBlocks : NULL);
+    }
     return score_max;
 }
 

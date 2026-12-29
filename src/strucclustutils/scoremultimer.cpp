@@ -773,6 +773,9 @@ static void releaseSpareThreads(int n) {
     }
 }
 
+// TMscore8_search_standard searches alignments of at least this length in OpenMP tasks
+const unsigned int MIN_MATCHES_FOR_HELPERS = 16384;
+
 class ComplexScorer {
 public:
     ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode, int threads)
@@ -918,8 +921,11 @@ public:
                 for (auto alnIdx : *clusters[i]) {
                     assignment.appendChainToChainAln(searchResult, searchResult.alnVec[alnIdx]);
                 }
+                // idle threads help with the TM-score of a long alignment, keep others from claiming them meanwhile
+                const int helpers = (extra == 0 && assignment.matches >= MIN_MATCHES_FOR_HELPERS) ? claimSpareThreads(threads - 1) : 0;
                 // matches==0 ? skip
                 scored[i] = assignment.getTmScore(aligner);
+                releaseSpareThreads(helpers);
                 if (!scored[i]) {
                     continue;
                 }
