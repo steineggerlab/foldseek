@@ -1287,10 +1287,21 @@ public:
         // if the interface lddt parameter is set and aligned chain num ==1, then this assignment doesn't pass
         // if the interface lddt parameter isn't set, interfacelddt is printed out as 0 if aligned chain num ==1
         // if aligned chain num > 1, always calculate}
+        // with a chain-tm-threshold, only the chains that pass it are compared
+        std::vector<unsigned char> inInterface(alnChainNum, 1);
+        size_t interfaceChainNum = alnChainNum;
+        if (par_.filtChainTmThr > 0 && (par_.covMode == Parameters::COV_MODE_TARGET || par_.covMode == Parameters::COV_MODE_QUERY)) {
+            const std::vector<float> &chainTms = (par_.covMode == Parameters::COV_MODE_TARGET) ? dbTMscores : qTMscores;
+            interfaceChainNum = 0;
+            for (size_t qidx = 0; qidx < alnChainNum; qidx++) {
+                inInterface[qidx] = chainTms[qidx] >= par_.filtChainTmThr;
+                interfaceChainNum += inInterface[qidx];
+            }
+        }
         float interfaceLddt = 0;
-        if (alnChainNum == 1 && par_.filtInterfaceLddtThr > 0) {
+        if (interfaceChainNum <= 1 && par_.filtInterfaceLddtThr > 0) {
             return;
-        } else if (alnChainNum > 1) {
+        } else if (interfaceChainNum > 1) {
             std::vector<int> qcaToResidue(assignment.qResidueLength, -1);
             std::vector<int> dbcaToResidue(assignment.dbResidueLength, -1);
             unsigned int numIncrease = 0;
@@ -1319,6 +1330,10 @@ public:
             alnChainSum = 0;
             unsigned int wholeIntLen = 0;
             for (size_t qidx = 0; qidx < alnChainNum; qidx++) {
+                if (!inInterface[qidx]) {
+                    alnChainSum += assignment.matchLenVec[qidx];
+                    continue;
+                }
                 std::string backtraceString = Matcher::uncompressAlignment(backtraceVec[qidx]);
                 std::vector<int> qchainIsMatch(qChainLengths[qidx], -1);
                 std::vector<bool> qchainIsVisited(qChainLengths[qidx], 0);
