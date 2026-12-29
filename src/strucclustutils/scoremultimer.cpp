@@ -9,6 +9,7 @@
 #include "set"
 #include "unordered_set"
 #include "tmalign/basic_fun.h"
+#include "tmalign/TMalign.h"
 #include "FileUtil.h"
 #include "LDDT.h"
 #include <map>
@@ -27,11 +28,21 @@
 #endif
 #define INTERFACE_THRESHOLD 8
 
-// squared d0 of the chain TM-scores
-static inline float chainTmD02(int dbLen) {
-    float d0 = 1.24*(cbrt(dbLen-15)) -1.8;
-    return d0*d0;
-}
+// d0 and distance cutoff of a chain TM-score, the same as TMaligner uses for the complex TM-score:
+// both come from the shorter length and residue pairs beyond the cutoff do not count
+struct ChainTmScale {
+    float d02;
+    float maxDistSq;
+    ChainTmScale(int qLen, int dbLen) {
+        float d0Min, normLen, scoreD8, d0, d0Search, dcu0;
+        parameter_set4search(qLen, dbLen, d0Min, normLen, scoreD8, d0, d0Search, dcu0);
+        d02 = d0 * d0;
+        maxDistSq = scoreD8 * scoreD8;
+    }
+    float term(float distSq) const {
+        return (distSq < maxDistSq) ? 1.0f / (1.0f + distSq / d02) : 0.0f;
+    }
+};
 
 // CA coordinates of one chain, read once per complex pair: x[len], y[len], z[len]
 struct CaPool {
@@ -1233,7 +1244,7 @@ private:
         const ChainToChainAln &aln = searchResult.alnVec[i];
         const unsigned int qLen = searchResult.qCa[aln.qPool].len;
         const unsigned int tLen = searchResult.dbCa[aln.dbPool].len;
-        const float d02 = chainTmD02(tLen);
+        const ChainTmScale scale(qLen, tLen);
         double sum = 0.0;
         forEachMatch(searchResult, aln, [&](float qx, float qy, float qz, float tx, float ty, float tz) {
             float x, y, z;
@@ -1241,7 +1252,7 @@ private:
             x -= qx;
             y -= qy;
             z -= qz;
-            sum += 1 / (1 + (x * x + y * y + z * z) / d02);
+            sum += scale.term(x * x + y * y + z * z);
         });
         qTm = (qLen > 0) ? (float) (sum / qLen) : 0.0f;
         tTm = (tLen > 0) ? (float) (sum / tLen) : 0.0f;
@@ -2302,11 +2313,11 @@ public:
             std::copy_n(&assignment.dbCaYVec[start], matchLen, tchain.y);
             std::copy_n(&assignment.dbCaZVec[start], matchLen, tchain.z);
             BasicFunction::do_rotation(tchain, tmt, matchLen, assignment.tmResult.t, assignment.tmResult.u);
-            const float d02 = chainTmD02(dbChainLengths[qidx]);
+            const ChainTmScale scale(qChainLengths[qidx], dbChainLengths[qidx]);
             float tmSum = 0;
             for (unsigned int i = 0; i < matchLen; i++) {
                 const float dist = BasicFunction::dist(assignment.qCaXVec[start + i], assignment.qCaYVec[start + i], assignment.qCaZVec[start + i], tmt.x[i], tmt.y[i], tmt.z[i]);
-                tmSum += 1/(1+dist/d02);
+                tmSum += scale.term(dist);
             }
             qTMscores[qidx] = tmSum / qChainLengths[qidx];
             dbTMscores[qidx] = tmSum / dbChainLengths[qidx];
