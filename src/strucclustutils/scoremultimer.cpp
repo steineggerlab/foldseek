@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <unordered_map>
 
 #ifdef OPENMP
 #include <omp.h>
@@ -192,6 +193,10 @@ struct Assignment {
     std::vector<resultToWriteWithKey_t> chainToChainResults;
     resultToWrite_t filterResult;
     unsigned int assignmentId;
+    // set by the filter
+    bool filterPassed = false;
+    unsigned int filterTComplexId = 0;
+    float filterAdjustAlnLen = 0;
 
     void appendChainToChainAln(const SearchResult &searchResult, const ChainToChainAln &aln) {
         const CaPool &q = searchResult.qCa[aln.qPool];
@@ -217,19 +222,16 @@ struct Assignment {
         chainToChainResults.emplace_back(aln.qChainKey, std::string(buffer, len - 1));
     }
 
-    void reset() {
-        matches = 0;
-        qCaXVec.clear();
-        qCaYVec.clear();
-        qCaZVec.clear();
-        dbCaXVec.clear();
-        dbCaYVec.clear();
-        dbCaZVec.clear();
-        uString.clear();
-        tString.clear();
-        chainToChainResults.clear();
-        assignmentResult.clear();
-        filterResult.clear();
+    // the coordinates are only needed until the assignment is scored and filtered
+    void releaseCoordinates() {
+        std::vector<float>().swap(qCaXVec);
+        std::vector<float>().swap(qCaYVec);
+        std::vector<float>().swap(qCaZVec);
+        std::vector<float>().swap(dbCaXVec);
+        std::vector<float>().swap(dbCaYVec);
+        std::vector<float>().swap(dbCaZVec);
+        std::vector<unsigned int>().swap(matchLenVec);
+        std::string().swap(backtrace);
     }
 
     bool getTmScore(TMaligner &tmAligner) {
@@ -256,16 +258,6 @@ struct Assignment {
         assignmentResult = tab + std::to_string(qTmScore) + tab + std::to_string(dbTmScore) + tab + uString + tab + tString;
         uString.clear();
         tString.clear();
-    }
-
-    void getChainToChainResult(const unsigned int qChainKey, std::string &chainToChainResult) const {
-        for (auto & chainResultWithKey: chainToChainResults) {
-            if (chainResultWithKey.first != qChainKey) {
-                continue;
-            }
-            chainToChainResult = chainResultWithKey.second;
-            return;
-        }
     }
 };
 
@@ -302,19 +294,55 @@ bool compareNeighborWithDist(const NeighborsWithDist &first, const NeighborsWith
     return false;
 }
 
-void getResult(std::string &result, std::string &currentResult, const Assignment &assignment) {
-    // currentResult.append("\t" + assignment.assignmentResult + "\t" + std::to_string(assignment.assignmentId));
-    // if (!assignment.filterResult.empty()) {
-    //     currentResult.append("\t" + assignment.filterResult);
-    // }
-    currentResult.append("\t" + assignment.assignmentResult);
-    if (!assignment.filterResult.empty()) {
-        currentResult.append("\t" + assignment.filterResult);
+// Collects the output lines per query chain in one pass over the assignments.
+// The lines of a query chain are in the order of the added assignments.
+class QueryChainResults {
+public:
+    void reset(const std::vector<unsigned int> &qChainKeys) {
+        keyToIdx.clear();
+        for (size_t i = 0; i < qChainKeys.size(); i++) {
+            keyToIdx.emplace(qChainKeys[i], i);
+        }
+        results.assign(qChainKeys.size(), resultToWrite_t());
+        lastSeen.assign(qChainKeys.size(), 0);
+        stamp = 0;
     }
-    currentResult.append(  + "\t" + std::to_string(assignment.assignmentId));
-    currentResult.append("\n");
-    result.append(currentResult);
-}
+
+    void add(const Assignment &assignment) {
+        stamp++;
+        suffix = "\t" + assignment.assignmentResult;
+        if (!assignment.filterResult.empty()) {
+            suffix.append("\t" + assignment.filterResult);
+        }
+        suffix.append("\t" + std::to_string(assignment.assignmentId) + "\n");
+        for (size_t i = 0; i < assignment.chainToChainResults.size(); i++) {
+            const resultToWriteWithKey_t &chainResult = assignment.chainToChainResults[i];
+            const size_t idx = keyToIdx.at(chainResult.first);
+            // only the first result of a query chain in an assignment is used
+            if (lastSeen[idx] == stamp) {
+                continue;
+            }
+            lastSeen[idx] = stamp;
+            results[idx].append(chainResult.second);
+            results[idx].append(suffix);
+        }
+    }
+
+    // writes the lines of all query chains and frees them
+    void write(const std::vector<unsigned int> &qChainKeys, DBWriter &resultWriter, unsigned int thread_idx) {
+        for (size_t i = 0; i < qChainKeys.size(); i++) {
+            resultWriter.writeData(results[i].c_str(), results[i].length(), qChainKeys[i], thread_idx);
+            resultToWrite_t().swap(results[i]);
+        }
+    }
+
+private:
+    std::unordered_map<unsigned int, size_t> keyToIdx;
+    std::vector<resultToWrite_t> results;
+    std::vector<size_t> lastSeen;
+    size_t stamp;
+    std::string suffix;
+};
 
 class DBSCANCluster {
 public:
@@ -820,7 +848,7 @@ public:
         searchResult.standardize(monomerIncludeMode);
     }
 
-    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments) {
+    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates) {
         // an assignment can not match more residues than the smaller complex has
         const unsigned int needed = std::min(searchResult.qResidueLen, searchResult.dbResidueLen) + maxChainLen;
         if (maxResLen < needed) {
@@ -844,6 +872,9 @@ public:
                 continue;
             }
             assignment.updateResultToWriteLines();
+            if (!keepCoordinates) {
+                assignment.releaseCoordinates();
+            }
             assignments.emplace_back(std::move(assignment));
         }
         finalClusters.clear();
@@ -989,10 +1020,9 @@ public:
             qInterfaceVec_[contact[0]].push_back(contact[2]);
         }
     }
+    // sets filterPassed, and filterResult, filterTComplexId and filterAdjustAlnLen if the assignment passes
     void filterAssignment(
-        unsigned int assignmentId,
         Assignment &assignment,
-        std::map<unsigned int, std::pair<Assignment, float>> &tCompBestAssignment,
         chainKeyToComplexId_t &dbChainKeyToComplexIdMap,
         complexIdToChainKeys_t &dbComplexIdToChainKeysMap
     ) 
@@ -1001,7 +1031,7 @@ public:
         unsigned int qalnlen = 0;
         unsigned int talnlen = 0;
         float adjustAlnLen = 0;
-        assignment.assignmentId = assignmentId;
+        assignment.filterPassed = false;
         assignment.filterResult.clear();
         size_t alnChainNum = assignment.chainToChainResults.size();
 
@@ -1023,7 +1053,7 @@ public:
         for (size_t i = 0; i < alnChainNum; i++) {
 
             const unsigned int &qKey = assignment.chainToChainResults[i].first;
-            std::string resultToWrite = assignment.chainToChainResults[i].second+"\t"+assignment.assignmentResult+"\t"+std::to_string(assignment.assignmentId);
+            std::string resultToWrite = assignment.chainToChainResults[i].second+"\t"+assignment.assignmentResult+"\t0";
             const char* data = resultToWrite.c_str();
 
             Matcher::result_t res;
@@ -1281,10 +1311,9 @@ public:
         result.append("\t");
         result.append(SSTR(interfaceLddt));
         assignment.filterResult = result;
-
-        auto it = tCompBestAssignment.find(tComplexId);
-        if (it == tCompBestAssignment.end() || adjustAlnLen > it->second.second)
-            tCompBestAssignment[tComplexId] = {assignment, adjustAlnLen};
+        assignment.filterTComplexId = tComplexId;
+        assignment.filterAdjustAlnLen = adjustAlnLen;
+        assignment.filterPassed = true;
     }
 
 private:
@@ -1453,6 +1482,8 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
             dbChainKeyToComplexSlotVec[it->first] = slotIt->second;
         }
     }
+    // Filter when multimercluster OR filtering paramters are set by user.
+    const bool useFilter = (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0);
     Debug::Progress progress(qComplexIndices.size());
 
 #pragma omp parallel
@@ -1461,12 +1492,11 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
 #ifdef OPENMP
         thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
-        resultToWrite_t resultToWrite;
-        resultToWrite_t currentResultToWrite;
+        QueryChainResults queryChainResults;
         QueryComplexLines queryLines(alnDbr, dbChainKeyToComplexSlotVec, dbComplexIndices.size(), thread_idx);
         SearchResult searchResult;
         std::vector<Assignment> assignments;
-        std::map<unsigned int, std::pair<Assignment, float>> tCompBestAssignment;
+        std::map<unsigned int, const Assignment *> tCompBestAssignment;
         ComplexScorer complexScorer(q3DiDbr, t3DiDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode);
 #pragma omp for schedule(dynamic, 1)
         // for each q complex
@@ -1486,6 +1516,10 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
                 }
                 continue;
             }
+            ComplexFilter filter(qChainKeys, q3DiDbr, qCaDbr, par, thread_idx);
+            if (useFilter) {
+                filter.computeInterfaceRegion();
+            }
             // for each db complex with alignments
             for (size_t dbIdx = 0; dbIdx < queryLines.size(); dbIdx++) {
                 const unsigned int dbComplexId = dbComplexIndices[queryLines.getDbComplexSlot(dbIdx)];
@@ -1494,63 +1528,48 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
                     searchResult.clear();
                     continue;
                 }
-                complexScorer.getAssignments(searchResult, assignments);
+                const size_t firstNew = assignments.size();
+                complexScorer.getAssignments(searchResult, assignments, useFilter);
+                if (useFilter) {
+                    for (size_t i = firstNew; i < assignments.size(); i++) {
+                        filter.filterAssignment(assignments[i], dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap);
+                        assignments[i].releaseCoordinates();
+                    }
+                }
                 searchResult.clear();
             }
             SORT_SERIAL(assignments.begin(), assignments.end(), compareAssignment);
-            // Filter when multimercluster OR filtering paramters are set by user.
-            if (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0 ){
-                // for each query chain key
-                ComplexFilter filter(qChainKeys, q3DiDbr, qCaDbr, par, thread_idx);
-                filter.computeInterfaceRegion();
-                // for each assignment, filter
-                for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                    filter.filterAssignment(assignmentId, assignments[assignmentId], tCompBestAssignment, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap);
+            for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++) {
+                assignments[assignmentId].assignmentId = assignmentId;
+            }
+            queryChainResults.reset(qChainKeys);
+            if (useFilter) {
+                // the best assignment per target complex
+                for (const Assignment &assignment : assignments) {
+                    if (!assignment.filterPassed) {
+                        continue;
+                    }
+                    const Assignment *&best = tCompBestAssignment[assignment.filterTComplexId];
+                    if (best == NULL || assignment.filterAdjustAlnLen > best->filterAdjustAlnLen) {
+                        best = &assignment;
+                    }
                 }
-                for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
-                    resultToWrite.clear();
-                    unsigned int & qKey = qChainKeys[qChainKeyIdx];
-                    for(const auto &pair : tCompBestAssignment) {
-                        const Assignment &assignment = pair.second.first;
-                        currentResultToWrite.clear();
-                        assignment.getChainToChainResult(qKey, currentResultToWrite);
-                        if (currentResultToWrite.empty()) {
-                            continue;
-                        }
-                        getResult(resultToWrite, currentResultToWrite, assignment);
-                    }   
-                    resultWriter.writeData(resultToWrite.c_str(), resultToWrite.length(), qKey, thread_idx);
+                for (const auto &pair : tCompBestAssignment) {
+                    queryChainResults.add(*pair.second);
                 }
             } else {
-                // for each assignment
-                for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                    Assignment &assignment = assignments[assignmentId];
-                    assignment.assignmentId = assignmentId;
-                }
-                for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
-                    resultToWrite.clear();
-                    unsigned int & qKey = qChainKeys[qChainKeyIdx];
-                    for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                        Assignment &assignment = assignments[assignmentId];
-                        // --min-aligned-chains is applied even without the filtering parameters
-                        if (assignment.chainToChainResults.size() < (size_t)par.minAlignedChains) {
-                            continue;
-                        }
-                        currentResultToWrite.clear();
-                        assignment.getChainToChainResult(qKey, currentResultToWrite);
-                        if (currentResultToWrite.empty()) {
-                            continue;
-                        }
-                        getResult(resultToWrite, currentResultToWrite, assignment);
-                    }   
-                    resultWriter.writeData(resultToWrite.c_str(), resultToWrite.length(), qKey, thread_idx);
+                for (Assignment &assignment : assignments) {
+                    // --min-aligned-chains is applied even without the filtering parameters
+                    if (assignment.chainToChainResults.size() >= (size_t) par.minAlignedChains) {
+                        queryChainResults.add(assignment);
+                    }
+                    std::vector<resultToWriteWithKey_t>().swap(assignment.chainToChainResults);
                 }
             }
+            queryChainResults.write(qChainKeys, resultWriter, thread_idx);
 
             queryLines.clear();
             assignments.clear();
-            currentResultToWrite.clear();
-            resultToWrite.clear();
             tCompBestAssignment.clear();
             progress.updateProgress();
         }
