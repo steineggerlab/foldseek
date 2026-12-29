@@ -231,7 +231,9 @@ double TMscore8_search(Coordinates &r1, Coordinates &r2,
     int i, m;
     float score_max, score, rmsd;
     const int kmax=Lali;
-    int k_ali[kmax], ka, k;
+    // one int per aligned residue, too large for the stack of a thread for huge complexes
+    std::vector<int> k_ali(kmax);
+    int ka, k;
     float t[3];
     float u[3][3];
     float d;
@@ -263,7 +265,8 @@ double TMscore8_search(Coordinates &r1, Coordinates &r2,
 
     score_max=-1;
     //find the maximum score starting from local structures superposition
-    int i_ali[kmax], n_cut;
+    std::vector<int> i_ali(kmax);
+    int n_cut;
     int L_frag; //fragment length
     int iL_max; //maximum starting postion for the fragment
 
@@ -308,7 +311,7 @@ double TMscore8_search(Coordinates &r1, Coordinates &r2,
 
             //get subsegment of this fragment
             d = local_d0_search - 1;
-            n_cut=score_fun8(xt, ytm, Lali, d, i_ali, &score,
+            n_cut=score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
                              Lnorm, score_d8, d0, mem);
             if(score>score_max)
             {
@@ -351,7 +354,7 @@ double TMscore8_search(Coordinates &r1, Coordinates &r2,
 //                Kabsch(r1, r2, n_cut, 1, &rmsd, t, u);
 
                 BasicFunction::do_rotation(xtm, xt, Lali, t, u);
-                n_cut=score_fun8(xt, ytm, Lali, d, i_ali, &score,
+                n_cut=score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
                                  Lnorm, score_d8, d0, mem);
                 if(score>score_max)
                 {
@@ -399,7 +402,9 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
     int i, m;
     float score_max, score, rmsd;
     const int kmax = Lali;
-    int k_ali[kmax], ka, k;
+    // one int per aligned residue, too large for the stack of a thread for huge complexes
+    std::vector<int> k_ali(kmax);
+    int ka, k;
     float t[3];
     float u[3][3];
     float d;
@@ -430,7 +435,8 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
 
     score_max = -1;
     //find the maximum score starting from local structures superposition
-    int i_ali[kmax], n_cut;
+    std::vector<int> i_ali(kmax);
+    int n_cut;
     int L_frag; //fragment length
     int iL_max; //maximum starting postion for the fragment
 
@@ -468,7 +474,7 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
             d = local_d0_search - 1;
             //n_cut = score_fun8_standard(xt, ytm, Lali, d, i_ali, &score,
             //                            score_sum_method, score_d8, d0);
-            n_cut = score_fun8(xt, ytm, Lali, d, i_ali, &score,
+            n_cut = score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
                              Lali, score_d8, d0, mem);
 
             if (score>score_max)
@@ -507,7 +513,7 @@ double TMscore8_search_standard(Coordinates &r1, Coordinates &r2,
                 //extract rotation matrix based on the fragment
                 KabschFast(r1, r2, n_cut, &rmsd, t, u, mem);
                 BasicFunction::do_rotation(xtm, xt, Lali, t, u);
-                n_cut = score_fun8(xt, ytm, Lali, d, i_ali, &score,
+                n_cut = score_fun8(xt, ytm, Lali, d, i_ali.data(), &score,
                                    Lali, score_d8, d0, mem);
                 if (score>score_max)
                 {
