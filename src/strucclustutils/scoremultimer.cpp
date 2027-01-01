@@ -12,27 +12,45 @@
 #include "FileUtil.h"
 #include "LDDT.h"
 #include <map>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <memory>
+#include <cstdint>
+#include <unordered_map>
 
 #ifdef OPENMP
 #include <omp.h>
 #endif
 #define INTERFACE_THRESHOLD 8
 
+// CA coordinates of one chain, read once per complex pair: x[len], y[len], z[len]
+struct CaPool {
+    unsigned int len = 0;
+    std::vector<float> xyz;
+};
+
+template <typename T>
+static void clearAndRelease(std::vector<T> &v) {
+    // keep small buffers for reuse, but do not hold on to the memory of a huge complex pair
+    if (v.capacity() > (1u << 16)) {
+        std::vector<T>().swap(v);
+    } else {
+        v.clear();
+    }
+}
+
 // carrying chainToChainAlignments from the same query and target complex
 struct SearchResult {
-    SearchResult() {}
-    SearchResult(std::vector<unsigned int> &qChainKeys, unsigned int qResidueLen, std::vector<unsigned int> &dbChainKeys, unsigned int dbResidueLen, const std::vector<ChainToChainAln> &alnVec) : qChainKeys(qChainKeys), dbChainKeys(dbChainKeys), qResidueLen(qResidueLen), dbResidueLen(dbResidueLen), alnVec(alnVec) {}
-
     std::vector<unsigned int> qChainKeys;
     std::vector<unsigned int> dbChainKeys;
     unsigned int qResidueLen;
     unsigned int dbResidueLen;
     std::vector<ChainToChainAln> alnVec;
-
-    void resetDbComplex(std::vector<unsigned int> &chainKeys, unsigned int residueLen) {
-        dbChainKeys = chainKeys;
-        dbResidueLen = residueLen;
-    }
+    std::vector<CaPool> qCa;
+    std::vector<CaPool> dbCa;
+    // matched residues of the alignments, one pool per thread that computed them
+    std::vector<std::vector<unsigned int>> matchRuns;
 
     void standardize(int MonomerIncludeMode) {
         if (dbResidueLen == 0)
@@ -63,11 +81,96 @@ struct SearchResult {
     }
 
     void clear() {
-        alnVec.clear();
+        clearAndRelease(alnVec);
+        for (size_t i = 0; i < matchRuns.size(); i++) {
+            clearAndRelease(matchRuns[i]);
+        }
+        qCa.clear();
+        dbCa.clear();
         qChainKeys.clear();
         dbChainKeys.clear();
     }
 };
+
+static inline float lddtDist2(const float *a, const float *b) {
+    float D2 = 0;
+    for (int i = 0; i < 3; i++) {
+        D2 += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+    return D2;
+}
+
+// lDDT of an alignment without gaps. Only looks at residue pairs in neighbouring grid cells, LDDTCalculator
+// needs memory for all residue pairs.
+static LDDTCalculator::LDDTScoreResult computeUngappedLddtSparse(unsigned int len, const float *qx, const float *qy, const float *qz,
+                                                                  const float *tx, const float *ty, const float *tz) {
+    std::vector<float> qBuf((size_t) len * 3), tBuf((size_t) len * 3);
+    std::vector<float *> qRows(len), tRows(len);
+    for (unsigned int i = 0; i < len; i++) {
+        qBuf[i * 3] = qx[i]; qBuf[i * 3 + 1] = qy[i]; qBuf[i * 3 + 2] = qz[i];
+        tBuf[i * 3] = tx[i]; tBuf[i * 3 + 1] = ty[i]; tBuf[i * 3 + 2] = tz[i];
+        qRows[i] = &qBuf[i * 3];
+        tRows[i] = &tBuf[i * 3];
+    }
+    float **queryCoordinates = qRows.data();
+    LDDTCalculator::Grid grid(queryCoordinates, len);
+
+    // The grid cell is as wide as the cutoff, so every pair within the cutoff lies in the same or an adjacent cell.
+    // Each unordered pair is visited once: the same cell plus 13 of the 26 neighbours.
+    const int DIR = 14;
+    const int dx[DIR] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+    const int dy[DIR] = {0, 1, 1, 1, 0, 0, 0, -1, -1, -1, 1, 1, 1, 0};
+    const int dz[DIR] = {0, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1, 0, -1, 1};
+    std::vector<float> reduceScore(std::max(1u, len), 0.0f);
+    std::vector<unsigned int> pairNum(len, 0);
+    std::vector<char> visited(grid.box_index.size(), 0);
+    for (unsigned int alignIdx = 0; alignIdx < len; alignIdx++) {
+        std::tuple<int, int, int> boxCoord = grid.getGridCoordinates(qRows[alignIdx]);
+        const size_t boxIdx = grid.getBoxIndex(boxCoord);
+        if (visited[boxIdx]) {
+            continue;
+        }
+        visited[boxIdx] = 1;
+        std::pair<size_t, size_t> boxMembers = grid.box_index[boxIdx].second;
+        for (size_t i = boxMembers.first; i < boxMembers.second; i++) {
+            int q1 = grid.box[i].second;
+            for (int dir = 0; dir < DIR; dir++) {
+                std::tuple<int, int, int> key = std::make_tuple(std::get<0>(boxCoord) + dx[dir],
+                                                                std::get<1>(boxCoord) + dy[dir],
+                                                                std::get<2>(boxCoord) + dz[dir]);
+                std::pair<size_t, size_t> primeMembers = grid.getBoxMemberRange(key);
+                for (size_t i2 = (dir == 0) ? i + 1 : primeMembers.first; i2 < primeMembers.second; i2++) {
+                    int q2 = grid.box[i2].second;
+                    const float dist2 = lddtDist2(qRows[q1], qRows[q2]);
+                    if (q1 == q2 || dist2 >= LDDTCalculator::CUTOFF_SQUARED) {
+                        continue;
+                    }
+                    const float distance = sqrt(dist2);
+                    const float distSub = sqrt(lddtDist2(tRows[q1], tRows[q2]));
+                    float d_l = std::abs(distance - distSub);
+                    float score = 0.25 * ((d_l < 0.5) + (d_l < 1.0) + (d_l < 2.0) + (d_l < 4.0));
+                    reduceScore[q1] += score;
+                    reduceScore[q2] += score;
+                    pairNum[q1]++;
+                    pairNum[q2]++;
+                }
+            }
+        }
+    }
+    for (unsigned int idx = 0; idx < len; idx++) {
+        reduceScore[idx] *= (pairNum[idx] != 0) ? 1.0f / pairNum[idx] : LDDTCalculator::INF;
+    }
+    return LDDTCalculator::LDDTScoreResult(reduceScore.data(), len);
+}
+
+// Alignment records are read up to this length
+const size_t MAX_ALN_LINE_LEN = 1024;
+
+static Matcher::result_t parseAlignmentLine(const char *line) {
+    char lineBuffer[MAX_ALN_LINE_LEN];
+    Util::getLine(line, SIZE_MAX, lineBuffer, MAX_ALN_LINE_LEN);
+    return Matcher::parseAlignmentRecord(lineBuffer);
+}
 
 // compute complex tm score
 // carrying final output lines
@@ -94,32 +197,45 @@ struct Assignment {
     std::vector<resultToWriteWithKey_t> chainToChainResults;
     resultToWrite_t filterResult;
     unsigned int assignmentId;
+    // set by the filter
+    bool filterPassed = false;
+    unsigned int filterTComplexId = 0;
+    float filterAdjustAlnLen = 0;
 
-    void appendChainToChainAln(ChainToChainAln &aln) {
+    void appendChainToChainAln(const SearchResult &searchResult, const ChainToChainAln &aln) {
+        const CaPool &q = searchResult.qCa[aln.qPool];
+        const CaPool &t = searchResult.dbCa[aln.dbPool];
+        const float *qCa = q.xyz.data();
+        const float *dbCa = t.xyz.data();
+        const unsigned int *runs = searchResult.matchRuns[aln.runPool].data() + aln.runStart;
+        for (unsigned int k = 0; k < aln.runCount; k += 3) {
+            const float *qRun = qCa + runs[k];
+            const float *dbRun = dbCa + runs[k + 1];
+            const size_t n = runs[k + 2];
+            qCaXVec.insert(qCaXVec.end(), qRun, qRun + n);
+            qCaYVec.insert(qCaYVec.end(), qRun + q.len, qRun + q.len + n);
+            qCaZVec.insert(qCaZVec.end(), qRun + 2 * (size_t) q.len, qRun + 2 * (size_t) q.len + n);
+            dbCaXVec.insert(dbCaXVec.end(), dbRun, dbRun + n);
+            dbCaYVec.insert(dbCaYVec.end(), dbRun + t.len, dbRun + t.len + n);
+            dbCaZVec.insert(dbCaZVec.end(), dbRun + 2 * (size_t) t.len, dbRun + 2 * (size_t) t.len + n);
+        }
         matches += aln.matches;
-        qCaXVec.insert(qCaXVec.end(), aln.qChain.caVecX.begin(), aln.qChain.caVecX.end());
-        qCaYVec.insert(qCaYVec.end(), aln.qChain.caVecY.begin(), aln.qChain.caVecY.end());
-        qCaZVec.insert(qCaZVec.end(), aln.qChain.caVecZ.begin(), aln.qChain.caVecZ.end());
-        dbCaXVec.insert(dbCaXVec.end(), aln.dbChain.caVecX.begin(), aln.dbChain.caVecX.end());
-        dbCaYVec.insert(dbCaYVec.end(), aln.dbChain.caVecY.begin(), aln.dbChain.caVecY.end());
-        dbCaZVec.insert(dbCaZVec.end(), aln.dbChain.caVecZ.begin(), aln.dbChain.caVecZ.end());
         matchLenVec.push_back(aln.matches);
-        chainToChainResults.emplace_back(aln.qChain.chainKey, aln.resultToWrite);
+        char buffer[4096];
+        const size_t len = Matcher::resultToBuffer(buffer, parseAlignmentLine(aln.line), true, true, false);
+        chainToChainResults.emplace_back(aln.qChainKey, std::string(buffer, len - 1));
     }
 
-    void reset() {
-        matches = 0;
-        qCaXVec.clear();
-        qCaYVec.clear();
-        qCaZVec.clear();
-        dbCaXVec.clear();
-        dbCaYVec.clear();
-        dbCaZVec.clear();
-        uString.clear();
-        tString.clear();
-        chainToChainResults.clear();
-        assignmentResult.clear();
-        filterResult.clear();
+    // the coordinates are only needed until the assignment is scored and filtered
+    void releaseCoordinates() {
+        std::vector<float>().swap(qCaXVec);
+        std::vector<float>().swap(qCaYVec);
+        std::vector<float>().swap(qCaZVec);
+        std::vector<float>().swap(dbCaXVec);
+        std::vector<float>().swap(dbCaYVec);
+        std::vector<float>().swap(dbCaZVec);
+        std::vector<unsigned int>().swap(matchLenVec);
+        std::string().swap(backtrace);
     }
 
     bool getTmScore(TMaligner &tmAligner) {
@@ -147,16 +263,6 @@ struct Assignment {
         uString.clear();
         tString.clear();
     }
-
-    void getChainToChainResult(const unsigned int qChainKey, std::string &chainToChainResult) const {
-        for (auto & chainResultWithKey: chainToChainResults) {
-            if (chainResultWithKey.first != qChainKey) {
-                continue;
-            }
-            chainToChainResult = chainResultWithKey.second;
-            return;
-        }
-    }
 };
 
 struct NeighborsWithDist {
@@ -165,45 +271,11 @@ struct NeighborsWithDist {
     float dist;
 };
 
-bool compareChainToChainAlnByDbComplexId(const ChainToChainAln &first, const ChainToChainAln &second) {
-    if (first.dbChain.complexId < second.dbChain.complexId) {
-        return true;
-    }
-    if (first.dbChain.complexId > second.dbChain.complexId) {
-        return false;
-    }
-
-    if (first.qChain.chainKey < second.qChain.chainKey) {
-        return true;
-    }
-    if (first.qChain.chainKey > second.qChain.chainKey) {
-        return false;
-    }
-
-    if (first.dbChain.chainKey < second.dbChain.chainKey) {
-        return true;
-    }
-    if (first.dbChain.chainKey > second.dbChain.chainKey) {
-        return false;
-    }
-    return false;
-}
-
 bool compareChainToChainAln(const ChainToChainAln &first, const ChainToChainAln &second) {
-    if (first.qChain.chainKey < second.qChain.chainKey) {
-        return true;
+    if (first.qChainKey != second.qChainKey) {
+        return first.qChainKey < second.qChainKey;
     }
-    if (first.qChain.chainKey > second.qChain.chainKey) {
-        return false;
-    }
-
-    if (first.dbChain.chainKey < second.dbChain.chainKey) {
-        return true;
-    }
-    if (first.dbChain.chainKey > second.dbChain.chainKey) {
-        return false;
-    }
-    return false;
+    return first.dbChainKey < second.dbChainKey;
 }
 
 bool compareAssignment(const Assignment &first, const Assignment &second) {
@@ -226,19 +298,55 @@ bool compareNeighborWithDist(const NeighborsWithDist &first, const NeighborsWith
     return false;
 }
 
-void getResult(std::string &result, std::string &currentResult, const Assignment &assignment) {
-    // currentResult.append("\t" + assignment.assignmentResult + "\t" + std::to_string(assignment.assignmentId));
-    // if (!assignment.filterResult.empty()) {
-    //     currentResult.append("\t" + assignment.filterResult);
-    // }
-    currentResult.append("\t" + assignment.assignmentResult);
-    if (!assignment.filterResult.empty()) {
-        currentResult.append("\t" + assignment.filterResult);
+// Collects the output lines per query chain in one pass over the assignments.
+// The lines of a query chain are in the order of the added assignments.
+class QueryChainResults {
+public:
+    void reset(const std::vector<unsigned int> &qChainKeys) {
+        keyToIdx.clear();
+        for (size_t i = 0; i < qChainKeys.size(); i++) {
+            keyToIdx.emplace(qChainKeys[i], i);
+        }
+        results.assign(qChainKeys.size(), resultToWrite_t());
+        lastSeen.assign(qChainKeys.size(), 0);
+        stamp = 0;
     }
-    currentResult.append(  + "\t" + std::to_string(assignment.assignmentId));
-    currentResult.append("\n");
-    result.append(currentResult);
-}
+
+    void add(const Assignment &assignment) {
+        stamp++;
+        suffix = "\t" + assignment.assignmentResult;
+        if (!assignment.filterResult.empty()) {
+            suffix.append("\t" + assignment.filterResult);
+        }
+        suffix.append("\t" + std::to_string(assignment.assignmentId) + "\n");
+        for (size_t i = 0; i < assignment.chainToChainResults.size(); i++) {
+            const resultToWriteWithKey_t &chainResult = assignment.chainToChainResults[i];
+            const size_t idx = keyToIdx.at(chainResult.first);
+            // only the first result of a query chain in an assignment is used
+            if (lastSeen[idx] == stamp) {
+                continue;
+            }
+            lastSeen[idx] = stamp;
+            results[idx].append(chainResult.second);
+            results[idx].append(suffix);
+        }
+    }
+
+    // writes the lines of all query chains and frees them
+    void write(const std::vector<unsigned int> &qChainKeys, DBWriter &resultWriter, unsigned int thread_idx) {
+        for (size_t i = 0; i < qChainKeys.size(); i++) {
+            resultWriter.writeData(results[i].c_str(), results[i].length(), qChainKeys[i], thread_idx);
+            resultToWrite_t().swap(results[i]);
+        }
+    }
+
+private:
+    std::unordered_map<unsigned int, size_t> keyToIdx;
+    std::vector<resultToWrite_t> results;
+    std::vector<size_t> lastSeen;
+    size_t stamp;
+    std::string suffix;
+};
 
 class DBSCANCluster {
 public:
@@ -436,10 +544,10 @@ private:
         dbFoundChainKeys.clear();
 
         for (auto neighborIdx : neighbors) {
-            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborIdx].qChain.chainKey).second)
+            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborIdx].qChainKey).second)
                 return true;
 
-            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborIdx].dbChain.chainKey).second)
+            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborIdx].dbChainKey).second)
                 return true;
         }
         return false;
@@ -488,16 +596,16 @@ private:
             dbBestTmScore.insert({dbChainKey, FLT_MIN});
         }
         for (auto &aln: searchResult.alnVec) {
-            unsigned int qKey = aln.qChain.chainKey;
-            unsigned int dbKey = aln.dbChain.chainKey;
+            unsigned int qKey = aln.qChainKey;
+            unsigned int dbKey = aln.dbChainKey;
             float tmScore = aln.tmScore;
             qBestTmScore[qKey] = std::max(tmScore, qBestTmScore[qKey]);
             dbBestTmScore[dbKey] = std::max(tmScore, dbBestTmScore[dbKey]);
         }
         size_t alnIdx = 0;
         while (alnIdx < searchResult.alnVec.size()) {
-            unsigned int qKey = searchResult.alnVec[alnIdx].qChain.chainKey;
-            unsigned int dbKey = searchResult.alnVec[alnIdx].dbChain.chainKey;
+            unsigned int qKey = searchResult.alnVec[alnIdx].qChainKey;
+            unsigned int dbKey = searchResult.alnVec[alnIdx].dbChainKey;
             float tmScore = searchResult.alnVec[alnIdx].tmScore;
             if (tmScore < std::max(qBestTmScore[qKey], dbBestTmScore[dbKey]) * TM_SCORE_MARGIN) {
                 searchResult.alnVec.erase(searchResult.alnVec.begin() + alnIdx);
@@ -525,145 +633,313 @@ private:
         SORT_SERIAL(neighborsWithDist.begin(), neighborsWithDist.end(), compareNeighborWithDist);
         neighbors.clear();
         for (auto neighborWithDist : neighborsWithDist) {
-            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].qChain.chainKey).second)
+            if (!qFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].qChainKey).second)
                 break;
-            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].dbChain.chainKey).second)
+            if (!dbFoundChainKeys.insert(searchResult.alnVec[neighborWithDist.neighbor].dbChainKey).second)
                 break;
             neighbors.emplace_back(neighborWithDist.neighbor);
         }
     }
 };
 
+// One record of the alignment database, with the index of its query chain in the query complex
+struct AlnLine {
+    const char *line;
+    unsigned int qIdx;
+    unsigned int dbChainKey;
+};
+
+// The alignment records of one query complex, grouped by target complex. The records are not
+// copied, they are read from the memory mapped alignment database when they are needed.
+class QueryComplexLines {
+public:
+    QueryComplexLines(DBReader<unsigned int> &alnDbr, const std::vector<unsigned int> &dbChainKeyToSlot, size_t dbComplexNum, unsigned int thread_idx)
+        : alnDbr(alnDbr), dbChainKeyToSlot(dbChainKeyToSlot), thread_idx(thread_idx), slotCount(dbComplexNum, 0) {}
+
+    void read(const std::vector<unsigned int> &qChainKeys) {
+        clear();
+        // the entries point into the strings, they must not move
+        decompressed.reserve(qChainKeys.size());
+        std::vector<const char *> entries(qChainKeys.size(), NULL);
+        for (size_t qIdx = 0; qIdx < qChainKeys.size(); qIdx++) {
+            const unsigned int id = alnDbr.getId(qChainKeys[qIdx]);
+            if (id == NOT_AVAILABLE_CHAIN_KEY) {
+                continue;
+            }
+            entries[qIdx] = alnDbr.getData(id, thread_idx);
+            if (alnDbr.isCompressed()) {
+                // the reader reuses its decompression buffer
+                decompressed.emplace_back(entries[qIdx]);
+                entries[qIdx] = decompressed.back().c_str();
+            }
+        }
+        // count the records per target complex, then fill them in
+        forEachLine(entries, [&](const AlnLine &, unsigned int slot) {
+            if (slotCount[slot]++ == 0) {
+                slots.push_back(slot);
+            }
+        });
+        SORT_SERIAL(slots.begin(), slots.end());
+        starts.assign(1, 0);
+        for (size_t i = 0; i < slots.size(); i++) {
+            const size_t start = starts.back();
+            starts.push_back(start + slotCount[slots[i]]);
+            slotCount[slots[i]] = start;
+        }
+        lines.resize(starts.back());
+        forEachLine(entries, [&](const AlnLine &line, unsigned int slot) {
+            lines[slotCount[slot]++] = line;
+        });
+        for (size_t i = 0; i < slots.size(); i++) {
+            slotCount[slots[i]] = 0;
+        }
+    }
+
+    void clear() {
+        clearAndRelease(lines);
+        slots.clear();
+        starts.clear();
+        decompressed.clear();
+    }
+
+    bool empty() const {
+        return lines.empty();
+    }
+
+    // number of target complexes with alignments
+    size_t size() const {
+        return slots.size();
+    }
+
+    unsigned int getDbComplexSlot(size_t i) const {
+        return slots[i];
+    }
+
+    // the records of the i-th target complex, in the order of the query chains
+    const AlnLine *begin(size_t i) const {
+        return lines.data() + starts[i];
+    }
+
+    const AlnLine *end(size_t i) const {
+        return lines.data() + starts[i + 1];
+    }
+
+private:
+    DBReader<unsigned int> &alnDbr;
+    const std::vector<unsigned int> &dbChainKeyToSlot;
+    const unsigned int thread_idx;
+    std::vector<AlnLine> lines;
+    std::vector<unsigned int> slots;
+    std::vector<size_t> starts;
+    std::vector<size_t> slotCount;
+    std::vector<std::string> decompressed;
+
+    template <typename F>
+    void forEachLine(const std::vector<const char *> &entries, F &&f) const {
+        for (size_t qIdx = 0; qIdx < entries.size(); qIdx++) {
+            const char *data = entries[qIdx];
+            while (data != NULL && *data != '\0') {
+                const AlnLine line = {data, (unsigned int) qIdx, Util::fast_atoi<unsigned int>(data)};
+                if (line.dbChainKey < dbChainKeyToSlot.size() && dbChainKeyToSlot[line.dbChainKey] != NOT_AVAILABLE_CHAIN_KEY) {
+                    f(line, dbChainKeyToSlot[line.dbChainKey]);
+                }
+                data = strchr(data, '\n');
+                if (data != NULL) {
+                    data++;
+                }
+            }
+        }
+    }
+};
+
+// Threads that have no query complex left to work on. The others claim them for nested loops, so there
+// are never more running threads than --threads.
+static std::atomic<int> spareThreads(0);
+
+static int claimSpareThreads(int want) {
+    int avail = spareThreads.load();
+    while (want > 0 && avail > 0) {
+        const int take = std::min(want, avail);
+        if (spareThreads.compare_exchange_weak(avail, avail - take)) {
+            return take;
+        }
+    }
+    return 0;
+}
+
+static void releaseSpareThreads(int n) {
+    if (n > 0) {
+        spareThreads += n;
+    }
+}
+
+// TMscore8_search_standard searches alignments of at least this length in OpenMP tasks
+const unsigned int MIN_MATCHES_FOR_HELPERS = 16384;
+
 class ComplexScorer {
 public:
-    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> &alnDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode)
-        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), alnDbr(alnDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode)  {
+    ComplexScorer(IndexReader *q3diDbr, IndexReader *t3diDbr, DBReader<unsigned int> *qCaDbr, DBReader<unsigned int> *tCaDbr, unsigned int thread_idx, float minAssignedChainsRatio, int monomerIncludeMode, int threads)
+        : q3diDbr(q3diDbr), t3diDbr(t3diDbr), qCaDbr(qCaDbr), tCaDbr(tCaDbr), thread_idx(thread_idx), minAssignedChainsRatio(minAssignedChainsRatio), monomerIncludeMode(monomerIncludeMode), threads(threads) {
         maxChainLen = std::max(q3diDbr->sequenceReader->getMaxSeqLen()+1, t3diDbr->sequenceReader->getMaxSeqLen()+1);
         maxResLen = maxChainLen * 2;
-        tmAligner = new TMaligner(maxResLen, false, true, false);
-    }
-    ~ComplexScorer() {
-        delete tmAligner;
+        prepareAligners(1);
     }
 
-    void getSearchResultLinesMap(std::vector<unsigned int> &qChainKeys, alignmentLinesMap_t &alignmentLinesMap) {
-        qResLen = getQueryResidueLength(qChainKeys);
-        if (qResLen == 0) {
+    // computes the superpositions of the alignments [begin, end) between a query and a target complex
+    void getSearchResult(const std::vector<unsigned int> &qChainKeys, const std::vector<unsigned int> &dbChainKeys, const AlnLine *begin, const AlnLine *end, SearchResult &searchResult) {
+        const unsigned int qResLen = getResidueLength(q3diDbr, qChainKeys);
+        const unsigned int dbResLen = getResidueLength(t3diDbr, dbChainKeys);
+        if (qResLen == 0 || dbResLen == 0) {
+            return;
+        }
+        // every query chain needs an alignment to the target complex
+        size_t alignedChains = 0;
+        for (const AlnLine *line = begin; line != end; ++line) {
+            alignedChains += (line == begin || line->qIdx != (line - 1)->qIdx);
+        }
+        if (alignedChains != qChainKeys.size()) {
             return;
         }
 
-        for (auto qChainKey: qChainKeys) {
-            unsigned int qDbKey = alnDbr.getId(qChainKey);
-            if (qDbKey == NOT_AVAILABLE_CHAIN_KEY) {
-                continue;
+        std::vector<std::pair<unsigned int, unsigned int>> dbKeyToIdx(dbChainKeys.size());
+        for (size_t dbIdx = 0; dbIdx < dbChainKeys.size(); dbIdx++) {
+            dbKeyToIdx[dbIdx] = std::make_pair(dbChainKeys[dbIdx], (unsigned int) dbIdx);
+        }
+        std::sort(dbKeyToIdx.begin(), dbKeyToIdx.end());
+        auto getDbIdx = [&dbKeyToIdx](unsigned int dbChainKey) {
+            return std::lower_bound(dbKeyToIdx.begin(), dbKeyToIdx.end(), std::make_pair(dbChainKey, 0u))->second;
+        };
+        // read the coordinates of every aligned chain once
+        searchResult.qCa.resize(qChainKeys.size());
+        searchResult.dbCa.resize(dbChainKeys.size());
+        for (const AlnLine *line = begin; line != end; ++line) {
+            CaPool &qCa = searchResult.qCa[line->qIdx];
+            CaPool &dbCa = searchResult.dbCa[getDbIdx(line->dbChainKey)];
+            if (qCa.xyz.empty()) {
+                readCa(qCaDbr, qChainKeys[line->qIdx], parseAlignmentLine(line->line).qLen, qCa);
             }
-            char *data = alnDbr.getData(qDbKey, thread_idx);
-            size_t dataSize = alnDbr.getDataSize();
-            if (*data == '\0') {
-                continue;
+            if (dbCa.xyz.empty()) {
+                readCa(tCaDbr, line->dbChainKey, parseAlignmentLine(line->line).dbLen, dbCa);
             }
-            char dbKeyBuffer[256];
-            char lineBuffer[1024];
-            while (*data != '\0') {
-                Util::parseKey(data, dbKeyBuffer);
-                const auto dbChainKey = static_cast<unsigned int>(strtoul(dbKeyBuffer, NULL, 10));
-                Util::getLine(data, dataSize, lineBuffer, 1024);
-                alignmentLinesMap.insert({{qChainKey, dbChainKey}, static_cast<std::string>(lineBuffer)});
-                data = Util::skipLine(data);
-            } // while end
-        } // for end
-    }
-
-    void getSearchResultByDbComplex(unsigned int qComplexId, unsigned int dbComplexId, std::vector<unsigned int> &qChainKeys, std::vector<unsigned int> &dbChainKeys, alignmentLinesMap_t &alignmentLinesMap, SearchResult &searchResult) {
-        bool hasBacktrace = false;
-        unsigned int dbResLen = getDbResidueLength(dbChainKeys);
-        if (dbResLen == 0) {
-            removeCurrAlnLines(qChainKeys, dbChainKeys, alignmentLinesMap);
-            return;
         }
 
-        Coordinate16 qCoords;
-        Coordinate16 tCoords;
-        currAlns.clear();
-        Chain qChain;
-        Chain dbChain;
-        // for each chain from the query Complex
-        for (auto qChainKey: qChainKeys) {
-            Matcher::result_t qAlnResult;
-            if (!getQueryAlnResult(qChainKey, dbChainKeys, alignmentLinesMap, qAlnResult)) {
-                return;
-            }
-            size_t qDbId = qCaDbr->getId(qChainKey);
-            char *qCaData = qCaDbr->getData(qDbId, thread_idx);
-            size_t qCaLength = qCaDbr->getEntryLen(qDbId);
-            unsigned int qLen = qAlnResult.qLen;
-            float *queryCaData = qCoords.read(qCaData, qAlnResult.qLen, qCaLength);
-            qChain = Chain(qComplexId, qChainKey);
-            tmAligner->initQuery(queryCaData, &queryCaData[qLen], &queryCaData[qLen * 2], NULL, qLen);
-            // for each alignment from the query chain
-            for (auto dbChainKey: dbChainKeys) {
-                std::string &data = alignmentLinesMap[{qChainKey, dbChainKey}];
-                if (data.empty()) {
-                    alignmentLinesMap.erase({qChainKey, dbChainKey});
+        std::vector<ChainToChainAln> &alns = searchResult.alnVec;
+        alns.resize(end - begin);
+        const int extra = claimSpareThreads((int) std::min((size_t) threads, alns.size()) - 1);
+        prepareAligners(1 + extra);
+        if (searchResult.matchRuns.size() < (size_t) (1 + extra)) {
+            searchResult.matchRuns.resize(1 + extra);
+        }
+#pragma omp parallel num_threads(1 + extra) if (extra > 0)
+        {
+            unsigned int workerIdx = 0;
+#ifdef OPENMP
+            workerIdx = extra > 0 ? omp_get_thread_num() : 0;
+#endif
+            TMaligner &aligner = *aligners[workerIdx];
+            std::vector<unsigned int> &runs = searchResult.matchRuns[workerIdx];
+            unsigned int currQIdx = UINT_MAX;
+#pragma omp for schedule(dynamic, 16)
+            for (size_t i = 0; i < alns.size(); i++) {
+                const AlnLine &line = begin[i];
+                ChainToChainAln &aln = alns[i];
+                aln.matches = 0;
+                const Matcher::result_t res = parseAlignmentLine(line.line);
+                // alignments without a backtrace can not be used
+                if (res.backtrace.empty()) {
                     continue;
                 }
-                Matcher::result_t dbAlnResult = Matcher::parseAlignmentRecord(data.c_str());
-                if (dbAlnResult.backtrace.empty()) {
-                    alignmentLinesMap.erase({qChainKey, dbChainKey});
-                    continue;
+                aln.line = line.line;
+                aln.qChainKey = qChainKeys[line.qIdx];
+                aln.dbChainKey = line.dbChainKey;
+                aln.qPool = line.qIdx;
+                aln.dbPool = getDbIdx(line.dbChainKey);
+                aln.label = INITIALIZED_LABEL;
+                float *qCa = searchResult.qCa[aln.qPool].xyz.data();
+                float *dbCa = searchResult.dbCa[aln.dbPool].xyz.data();
+                if (currQIdx != line.qIdx) {
+                    aligner.initQuery(qCa, &qCa[res.qLen], &qCa[res.qLen * 2], NULL, res.qLen);
+                    currQIdx = line.qIdx;
                 }
-                hasBacktrace = true;
-                size_t tCaId = tCaDbr->getId(dbChainKey);
-                char *tCaData = tCaDbr->getData(tCaId, thread_idx);
-                size_t tCaLength = tCaDbr->getEntryLen(tCaId);
-                unsigned int dbLen = dbAlnResult.dbLen;
-                float *targetCaData = tCoords.read(tCaData, dbLen, tCaLength);
-                dbChain = Chain(dbComplexId, dbChainKey);
-                TMaligner::TMscoreResult tmResult = tmAligner->computeTMscore(targetCaData, &targetCaData[dbLen], &targetCaData[dbLen * 2], dbLen, dbAlnResult.qStartPos, dbAlnResult.dbStartPos, Matcher::uncompressAlignment(dbAlnResult.backtrace), dbAlnResult.qLen);
-                currAlns.emplace_back(qChain, dbChain, queryCaData, targetCaData, dbAlnResult, tmResult);
-                alignmentLinesMap.erase({qChainKey, dbChainKey});
+                const TMaligner::TMscoreResult tmResult = aligner.computeTMscore(dbCa, &dbCa[res.dbLen], &dbCa[res.dbLen * 2], res.dbLen, res.qStartPos, res.dbStartPos, res.backtrace, res.qLen);
+                aln.tmScore = (float) tmResult.tmscore;
+                for (int k = 0; k < 9; k++) {
+                    aln.superposition[k] = tmResult.u[k / 3][k % 3];
+                }
+                for (int k = 0; k < 3; k++) {
+                    aln.superposition[9 + k] = tmResult.t[k];
+                }
+                aln.runPool = workerIdx;
+                aln.runStart = runs.size();
+                aln.matches = appendMatchRuns(res, runs);
+                aln.runCount = (unsigned int) (runs.size() - aln.runStart);
             }
-        } // for end
-
-        // When no alignment is found.
-        if (currAlns.empty()) {
-            return;
         }
+        releaseSpareThreads(extra);
 
-        // When alignments have no backtrace
-        if (!hasBacktrace) {
-            Debug(Debug::ERROR) << "Backtraces are required. Please run search with '-a' option.\n";
-            EXIT(EXIT_FAILURE);
-        }
-
-        SORT_SERIAL(currAlns.begin(), currAlns.end(), compareChainToChainAln);
-        searchResult = SearchResult(qChainKeys, qResLen, dbChainKeys, dbResLen, currAlns);
+        alns.erase(std::remove_if(alns.begin(), alns.end(), [](const ChainToChainAln &aln) { return aln.matches == 0; }), alns.end());
+        // only the first alignment between two chains is used
+        std::stable_sort(alns.begin(), alns.end(), compareChainToChainAln);
+        alns.erase(std::unique(alns.begin(), alns.end(), [](const ChainToChainAln &a, const ChainToChainAln &b) {
+            return a.qChainKey == b.qChainKey && a.dbChainKey == b.dbChainKey;
+        }), alns.end());
+        searchResult.qChainKeys = qChainKeys;
+        searchResult.dbChainKeys = dbChainKeys;
+        searchResult.qResidueLen = qResLen;
+        searchResult.dbResidueLen = dbResLen;
         searchResult.standardize(monomerIncludeMode);
     }
 
-    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments) {
-        if (maxResLen < maxChainLen * std::min(searchResult.qChainKeys.size(),  searchResult.dbChainKeys.size())) {
-            delete tmAligner;
-            maxResLen = std::max(searchResult.qChainKeys.size(), searchResult.dbChainKeys.size()) * maxChainLen;
-            tmAligner = new TMaligner(maxResLen, false, true, false);
-        }
+    void getAssignments(SearchResult &searchResult, std::vector<Assignment> &assignments, bool keepCoordinates) {
+        // an assignment can not match more residues than the smaller complex has
+        maxResLen = std::max(maxResLen, std::min(searchResult.qResidueLen, searchResult.dbResidueLen) + maxChainLen);
         finalClusters.clear();
         DBSCANCluster dbscanCluster(searchResult, finalClusters, minAssignedChainsRatio);
         if (!dbscanCluster.getAlnClusters()) {
             finalClusters.clear();
             return;
         }
-        for (auto &cluster : finalClusters) {
-            Assignment assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
-            for (auto alnIdx : cluster) {
-                assignment.appendChainToChainAln(searchResult.alnVec[alnIdx]);
+        std::vector<const cluster_t *> clusters;
+        for (const cluster_t &cluster : finalClusters) {
+            clusters.push_back(&cluster);
+        }
+        std::vector<Assignment> results(clusters.size());
+        std::vector<char> scored(clusters.size(), 0);
+        const int extra = claimSpareThreads((int) std::min((size_t) threads, clusters.size()) - 1);
+        prepareAligners(1 + extra);
+#pragma omp parallel num_threads(1 + extra) if (extra > 0)
+        {
+            unsigned int workerIdx = 0;
+#ifdef OPENMP
+            workerIdx = extra > 0 ? omp_get_thread_num() : 0;
+#endif
+            TMaligner &aligner = *aligners[workerIdx];
+#pragma omp for schedule(dynamic, 1)
+            for (size_t i = 0; i < clusters.size(); i++) {
+                Assignment &assignment = results[i];
+                assignment = Assignment(searchResult.qResidueLen, searchResult.dbResidueLen);
+                for (auto alnIdx : *clusters[i]) {
+                    assignment.appendChainToChainAln(searchResult, searchResult.alnVec[alnIdx]);
+                }
+                // idle threads help with the TM-score of a long alignment, keep others from claiming them meanwhile
+                const int helpers = (extra == 0 && assignment.matches >= MIN_MATCHES_FOR_HELPERS) ? claimSpareThreads(threads - 1) : 0;
+                // matches==0 ? skip
+                scored[i] = assignment.getTmScore(aligner);
+                releaseSpareThreads(helpers);
+                if (!scored[i]) {
+                    continue;
+                }
+                assignment.updateResultToWriteLines();
+                if (!keepCoordinates) {
+                    assignment.releaseCoordinates();
+                }
             }
-            // matches==0 ? skip
-            if (!assignment.getTmScore(*tmAligner)) {
-                continue;
+        }
+        releaseSpareThreads(extra);
+        for (size_t i = 0; i < clusters.size(); i++) {
+            if (scored[i]) {
+                assignments.emplace_back(std::move(results[i]));
             }
-            assignment.updateResultToWriteLines();
-            assignments.emplace_back(std::move(assignment));
         }
         finalClusters.clear();
     }
@@ -671,64 +947,72 @@ public:
 private:
     IndexReader *q3diDbr;
     IndexReader *t3diDbr;
-    DBReader<unsigned int> &alnDbr;
     DBReader<unsigned int> *qCaDbr;
     DBReader<unsigned int> *tCaDbr;
     const unsigned int thread_idx;
     const float minAssignedChainsRatio;
     const int monomerIncludeMode;
-    TMaligner *tmAligner;
+    const int threads;
+    // the first one belongs to this thread, the others to the spare threads it claims
+    std::vector<std::unique_ptr<TMaligner>> aligners;
+    unsigned int alignerLen = 0;
     unsigned int maxChainLen;
     unsigned int maxResLen;
-    std::vector<ChainToChainAln> currAlns;
+    Coordinate16 caCoords;
     std::set<cluster_t> finalClusters;
-    unsigned int qResLen;
 
-    unsigned int getQueryResidueLength(std::vector<unsigned int> &qChainKeys) const {
-        unsigned int qResidueLen = 0;
-        size_t qDbId;
-        for (auto qChainKey: qChainKeys) {
-            qDbId = q3diDbr->sequenceReader->getId(qChainKey);
+    void prepareAligners(size_t count) {
+        if (alignerLen < maxResLen) {
+            aligners.clear();
+            alignerLen = maxResLen;
+        }
+        while (aligners.size() < count) {
+            aligners.emplace_back(new TMaligner(alignerLen, false, true, false));
+        }
+    }
+
+    static unsigned int getResidueLength(IndexReader *dbr, const std::vector<unsigned int> &chainKeys) {
+        unsigned int residueLen = 0;
+        for (auto chainKey: chainKeys) {
+            const unsigned int id = dbr->sequenceReader->getId(chainKey);
             // Not accessible
-            if (qDbId == NOT_AVAILABLE_CHAIN_KEY)
+            if (id == NOT_AVAILABLE_CHAIN_KEY)
                 return 0;
 
-            qResidueLen += q3diDbr->sequenceReader->getSeqLen(qDbId);
+            residueLen += dbr->sequenceReader->getSeqLen(id);
         }
-        return qResidueLen;
+        return residueLen;
     }
 
-    unsigned int getDbResidueLength(const std::vector<unsigned int> &dbChainKeys) const {
-        unsigned int dbResidueLen = 0;
-        size_t tDbId;
-        for (auto dbChainKey: dbChainKeys) {
-            tDbId = t3diDbr->sequenceReader->getId(dbChainKey);
-            // Not accessible
-            if (tDbId == NOT_AVAILABLE_CHAIN_KEY)
-                return 0;
-
-            dbResidueLen += t3diDbr->sequenceReader->getSeqLen(tDbId);
-        }
-        return dbResidueLen;
+    void readCa(DBReader<unsigned int> *caDbr, unsigned int chainKey, unsigned int len, CaPool &pool) {
+        const size_t id = caDbr->getId(chainKey);
+        const float *coords = caCoords.read(caDbr->getData(id, thread_idx), len, caDbr->getEntryLen(id));
+        pool.len = len;
+        pool.xyz.assign(coords, coords + (size_t) len * 3);
     }
 
-    static void removeCurrAlnLines(const std::vector<unsigned int> &qChainKeys, const std::vector<unsigned int> &dbChainKeys,  alignmentLinesMap_t &alignmentLinesMap) {
-        for (auto qChainKey: qChainKeys) {
-            for (auto dbChainKey: dbChainKeys) {
-                alignmentLinesMap.erase({qChainKey, dbChainKey});
+    // appends the (qPos, dbPos, length) triples of the consecutive matches, returns the number of matches
+    static unsigned int appendMatchRuns(const Matcher::result_t &res, std::vector<unsigned int> &runs) {
+        unsigned int matches = 0;
+        unsigned int qPos = res.qStartPos;
+        unsigned int dbPos = res.dbStartPos;
+        bool inRun = false;
+        for (size_t i = 0; i < res.backtrace.size(); i++) {
+            const char state = res.backtrace[i];
+            if (state == 'M') {
+                if (inRun == false) {
+                    runs.push_back(qPos);
+                    runs.push_back(dbPos);
+                    runs.push_back(0);
+                }
+                runs.back()++;
+                matches++;
             }
+            inRun = state == 'M';
+            qPos += (state == 'M' || state == 'I');
+            dbPos += (state == 'M' || state == 'D');
         }
-    }
-
-    static bool getQueryAlnResult(unsigned int qChainKey, const std::vector<unsigned int> &dbChainKeys,  alignmentLinesMap_t &alignmentLinesMap, Matcher::result_t &qAlnResult) {
-        for (auto dbChainKey: dbChainKeys) {
-            if (alignmentLinesMap[{qChainKey, dbChainKey}].empty()) {
-                continue;
-            }
-            qAlnResult = Matcher::parseAlignmentRecord(alignmentLinesMap[{qChainKey, dbChainKey}].c_str());
-            return true;
-        }
-        return false;
+        return matches;
     }
 };
 
@@ -752,49 +1036,70 @@ public:
 
     void computeInterfaceRegion()
     {
-        float threshold = INTERFACE_THRESHOLD;
-        float d2 = threshold * threshold;
-        Coordinate16 coords, coords2;
-
+        const float d2 = INTERFACE_THRESHOLD * INTERFACE_THRESHOLD;
+        // a bit wider than the threshold, so residues in contact are in the same or in neighbouring cells
+        const float cellSize = INTERFACE_THRESHOLD + 1.0f;
+        const int64_t cellOffset = 1 << 20;
+        struct Residue {
+            // x, y and z of the grid cell in 21 bits each
+            int64_t cell;
+            unsigned int chain;
+            unsigned int res;
+            float x, y, z;
+        };
+        size_t residueNum = 0;
+        for (const unsigned int chainKey : qChainKeys_) {
+            residueNum += qDbr_->sequenceReader->getSeqLen(qDbr_->sequenceReader->getId(chainKey));
+        }
+        std::vector<Residue> residues;
+        residues.reserve(residueNum);
+        Coordinate16 coords;
         for (size_t chainIdx = 0; chainIdx < qChainKeys_.size(); chainIdx++) {
-            unsigned int chainKey = qChainKeys_[chainIdx];
+            const unsigned int chainKey = qChainKeys_[chainIdx];
             qChainKeyTochainIdx_[chainKey] = chainIdx;
-
-            unsigned int chainDbId = qDbr_->sequenceReader->getId(chainKey);
-            char *cadata = qStructDbr_->getData(chainDbId, thread_idx);
-            size_t caLength = qStructDbr_->getEntryLen(chainDbId);
-            size_t chainLen = qDbr_->sequenceReader->getSeqLen(chainDbId);
-            float *chainData = coords.read(cadata, chainLen, caLength);
-
-            for (size_t chainIdx2 = 0; chainIdx2 < qChainKeys_.size(); chainIdx2++) {
-                if (chainIdx == chainIdx2) continue;
-
-                unsigned int chainKey2 = qChainKeys_[chainIdx2];
-                unsigned int chainDbId2 = qDbr_->sequenceReader->getId(chainKey2);
-                char *cadata2 = qStructDbr_->getData(chainDbId2, thread_idx);
-                size_t caLength2 = qStructDbr_->getEntryLen(chainDbId2);
-                size_t chainLen2 = qDbr_->sequenceReader->getSeqLen(chainDbId2);
-                float *chainData2 = coords2.read(cadata2, chainLen2, caLength2);
-
-                for (size_t res1 = 0; res1 < chainLen; res1++) {
-                    for (size_t res2 = 0; res2 < chainLen2; res2++) {
-                        float dist = BasicFunction::dist(
-                            chainData[res1], chainData[chainLen + res1], chainData[2 * chainLen + res1],
-                            chainData2[res2], chainData2[chainLen2 + res2], chainData2[2 * chainLen2 + res2]
-                        );
-                        if (dist < d2) {
-                            qInterfaceVec_[chainIdx].push_back(res1);
-                            break;
+            const unsigned int chainDbId = qDbr_->sequenceReader->getId(chainKey);
+            const size_t chainLen = qDbr_->sequenceReader->getSeqLen(chainDbId);
+            const float *ca = coords.read(qStructDbr_->getData(chainDbId, thread_idx), chainLen, qStructDbr_->getEntryLen(chainDbId));
+            for (size_t res = 0; res < chainLen; res++) {
+                const float x = ca[res], y = ca[chainLen + res], z = ca[2 * chainLen + res];
+                int64_t cell = 0;
+                for (const float v : {x, y, z}) {
+                    cell = (cell << 21) + (int64_t) std::floor(v / cellSize) + cellOffset;
+                }
+                residues.push_back({cell, (unsigned int) chainIdx, (unsigned int) res, x, y, z});
+            }
+        }
+        std::sort(residues.begin(), residues.end(), [](const Residue &a, const Residue &b) { return a.cell < b.cell; });
+        // (chain, other chain, residue) of the contacts
+        std::vector<std::array<unsigned int, 3>> contacts;
+        typedef std::vector<Residue>::const_iterator ResidueIt;
+        for (ResidueIt begin = residues.begin(), end; begin != residues.end(); begin = end) {
+            end = std::find_if(begin, residues.cend(), [begin](const Residue &r) { return r.cell != begin->cell; });
+            for (int64_t dx = -1; dx <= 1; dx++) {
+                for (int64_t dy = -1; dy <= 1; dy++) {
+                    // the three neighbouring cells in z are consecutive
+                    const int64_t middle = begin->cell + dx * (1LL << 42) + dy * (1LL << 21);
+                    ResidueIt other = std::lower_bound(residues.cbegin(), residues.cend(), middle - 1, [](const Residue &r, int64_t cell) { return r.cell < cell; });
+                    for (; other != residues.end() && other->cell <= middle + 1; ++other) {
+                        for (ResidueIt r = begin; r != end; ++r) {
+                            if (r->chain != other->chain && BasicFunction::dist(r->x, r->y, r->z, other->x, other->y, other->z) < d2) {
+                                contacts.push_back({{r->chain, other->chain, r->res}});
+                            }
                         }
                     }
                 }
             }
         }
+        // the residues of a chain are grouped by the other chain, the lDDT below depends on this order
+        std::sort(contacts.begin(), contacts.end());
+        contacts.erase(std::unique(contacts.begin(), contacts.end()), contacts.end());
+        for (const std::array<unsigned int, 3> &contact : contacts) {
+            qInterfaceVec_[contact[0]].push_back(contact[2]);
+        }
     }
+    // sets filterPassed, and filterResult, filterTComplexId and filterAdjustAlnLen if the assignment passes
     void filterAssignment(
-        unsigned int assignmentId,
         Assignment &assignment,
-        std::map<unsigned int, std::pair<Assignment, float>> &tCompBestAssignment,
         chainKeyToComplexId_t &dbChainKeyToComplexIdMap,
         complexIdToChainKeys_t &dbComplexIdToChainKeysMap
     ) 
@@ -803,7 +1108,7 @@ public:
         unsigned int qalnlen = 0;
         unsigned int talnlen = 0;
         float adjustAlnLen = 0;
-        assignment.assignmentId = assignmentId;
+        assignment.filterPassed = false;
         assignment.filterResult.clear();
         size_t alnChainNum = assignment.chainToChainResults.size();
 
@@ -825,7 +1130,7 @@ public:
         for (size_t i = 0; i < alnChainNum; i++) {
 
             const unsigned int &qKey = assignment.chainToChainResults[i].first;
-            std::string resultToWrite = assignment.chainToChainResults[i].second+"\t"+assignment.assignmentResult+"\t"+std::to_string(assignment.assignmentId);
+            std::string resultToWrite = assignment.chainToChainResults[i].second+"\t"+assignment.assignmentResult+"\t0";
             const char* data = resultToWrite.c_str();
 
             Matcher::result_t res;
@@ -1049,10 +1354,7 @@ public:
             }
             unsigned int intAlnLen = dbIntVecX.size();
             if (intAlnLen > 0) {
-                std::string alnbt(intAlnLen, 'M');
-                LDDTCalculator lddtcalculator(intAlnLen+1, intAlnLen+1);
-                lddtcalculator.initQuery(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0]);
-                LDDTCalculator::LDDTScoreResult lddtres = lddtcalculator.computeLDDTScore(intAlnLen, 0, 0, alnbt, &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
+                LDDTCalculator::LDDTScoreResult lddtres = computeUngappedLddtSparse(intAlnLen, &qIntVecX[0], &qIntVecY[0], &qIntVecZ[0], &dbIntVecX[0], &dbIntVecY[0], &dbIntVecZ[0]);
                 interfaceLddt = lddtres.avgLddtScore * lddtres.scoreLength / wholeIntLen;
                 if (std::isnan(interfaceLddt)) {
                     interfaceLddt = 0;
@@ -1086,10 +1388,9 @@ public:
         result.append("\t");
         result.append(SSTR(interfaceLddt));
         assignment.filterResult = result;
-
-        auto it = tCompBestAssignment.find(tComplexId);
-        if (it == tCompBestAssignment.end() || adjustAlnLen > it->second.second)
-            tCompBestAssignment[tComplexId] = {assignment, adjustAlnLen};
+        assignment.filterTComplexId = tComplexId;
+        assignment.filterAdjustAlnLen = adjustAlnLen;
+        assignment.filterPassed = true;
     }
 
 private:
@@ -1242,29 +1543,46 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
     // seems not used
     // qChainKeyToChainNameMap.clear();
     // dbChainKeyToChainNameMap.clear();
+    // a slot is the position of a target complex in the lookup order
+    unsigned int maxDbChainKey = 0;
+    for (chainKeyToComplexId_t::const_iterator it = dbChainKeyToComplexIdMap.begin(); it != dbChainKeyToComplexIdMap.end(); ++it) {
+        maxDbChainKey = std::max(maxDbChainKey, it->first);
+    }
+    std::map<unsigned int, unsigned int> dbComplexIdToSlot;
+    for (size_t slot = 0; slot < dbComplexIndices.size(); slot++) {
+        dbComplexIdToSlot.emplace(dbComplexIndices[slot], (unsigned int) slot);
+    }
+    std::vector<unsigned int> dbChainKeyToComplexSlotVec(static_cast<size_t>(maxDbChainKey) + 1, NOT_AVAILABLE_CHAIN_KEY);
+    for (chainKeyToComplexId_t::const_iterator it = dbChainKeyToComplexIdMap.begin(); it != dbChainKeyToComplexIdMap.end(); ++it) {
+        std::map<unsigned int, unsigned int>::const_iterator slotIt = dbComplexIdToSlot.find(it->second);
+        if (slotIt != dbComplexIdToSlot.end()) {
+            dbChainKeyToComplexSlotVec[it->first] = slotIt->second;
+        }
+    }
+    // Filter when multimercluster OR filtering paramters are set by user.
+    const bool useFilter = (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0);
+    spareThreads = 0;
     Debug::Progress progress(qComplexIndices.size());
+#ifdef OPENMP
+    omp_set_max_active_levels(2);
+#endif
 
 #pragma omp parallel
     {
         unsigned int thread_idx = 0;
-        Coordinate16 qcoords;
-        Coordinate16 tcoords;
-        Matcher::result_t res;
 #ifdef OPENMP
         thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
-        resultToWrite_t resultToWrite;
-        resultToWrite_t currentResultToWrite;
-        alignmentLinesMap_t alignmentLinesMap;
+        QueryChainResults queryChainResults;
+        QueryComplexLines queryLines(alnDbr, dbChainKeyToComplexSlotVec, dbComplexIndices.size(), thread_idx);
         SearchResult searchResult;
         std::vector<Assignment> assignments;
-        std::map<unsigned int, std::pair<Assignment, float>> tCompBestAssignment;
-        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, alnDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode);
-#pragma omp for schedule(dynamic, 1)
+        std::map<unsigned int, const Assignment *> tCompBestAssignment;
+        ComplexScorer complexScorer(q3DiDbr, t3DiDbr, qCaDbr, tCaDbr, thread_idx, minAssignedChainsRatio, monomerIncludeMode, par.threads);
+#pragma omp for schedule(dynamic, 1) nowait
         // for each q complex
         for (size_t qCompIdx = 0; qCompIdx < qComplexIndices.size(); qCompIdx++) {
-            unsigned int qComplexId = qComplexIndices[qCompIdx];
-            std::vector<unsigned int> &qChainKeys = qComplexIdToChainKeysMap.at(qComplexId);
+            std::vector<unsigned int> &qChainKeys = qComplexIdToChainKeysMap.at(qComplexIndices[qCompIdx]);
             if (monomerIncludeMode == SKIP_MONOMERS && qChainKeys.size() < MULTIPLE_CHAINED_COMPLEX) {
                 for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
                     resultWriter.writeData("", 0, qChainKeys[qChainKeyIdx], thread_idx);
@@ -1272,82 +1590,71 @@ int scoremultimer(int argc, const char **argv, const Command &command) {
                 progress.updateProgress();
                 continue;
             }
-            // read the search file only once
-            complexScorer.getSearchResultLinesMap(qChainKeys, alignmentLinesMap);
-            if (alignmentLinesMap.empty()) {
+            queryLines.read(qChainKeys);
+            if (queryLines.empty()) {
                 for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
                     resultWriter.writeData("", 0, qChainKeys[qChainKeyIdx], thread_idx);
                 }
                 continue;
             }
-            // for each db complex
-            for (size_t dbId = 0; dbId < dbComplexIndices.size(); dbId++) {
-                unsigned int dbComplexId = dbComplexIndices[dbId];
-                std::vector<unsigned int> &dbChainKeys = dbComplexIdToChainKeysMap.at(dbComplexId);
-                complexScorer.getSearchResultByDbComplex(qComplexId, dbComplexId, qChainKeys, dbChainKeys, alignmentLinesMap, searchResult);
+            ComplexFilter filter(qChainKeys, q3DiDbr, qCaDbr, par, thread_idx);
+            if (useFilter) {
+                filter.computeInterfaceRegion();
+            }
+            // for each db complex with alignments
+            for (size_t dbIdx = 0; dbIdx < queryLines.size(); dbIdx++) {
+                const unsigned int dbComplexId = dbComplexIndices[queryLines.getDbComplexSlot(dbIdx)];
+                complexScorer.getSearchResult(qChainKeys, dbComplexIdToChainKeysMap.at(dbComplexId), queryLines.begin(dbIdx), queryLines.end(dbIdx), searchResult);
                 if (searchResult.alnVec.empty()) {
+                    searchResult.clear();
                     continue;
                 }
-                complexScorer.getAssignments(searchResult, assignments);
+                const size_t firstNew = assignments.size();
+                complexScorer.getAssignments(searchResult, assignments, useFilter);
+                if (useFilter) {
+                    for (size_t i = firstNew; i < assignments.size(); i++) {
+                        filter.filterAssignment(assignments[i], dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap);
+                        assignments[i].releaseCoordinates();
+                    }
+                }
                 searchResult.clear();
             }
             SORT_SERIAL(assignments.begin(), assignments.end(), compareAssignment);
-            // Filter when multimercluster OR filtering paramters are set by user.
-            if (par.filtMultTmThr + par.filtChainTmThr + par.filtInterfaceLddtThr > 0 ){
-                // for each query chain key
-                ComplexFilter filter(qChainKeys, q3DiDbr, qCaDbr, par, thread_idx);
-                filter.computeInterfaceRegion();
-                // for each assignment, filter
-                for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                    filter.filterAssignment(assignmentId, assignments[assignmentId], tCompBestAssignment, dbChainKeyToComplexIdMap, dbComplexIdToChainKeysMap);
+            for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++) {
+                assignments[assignmentId].assignmentId = assignmentId;
+            }
+            queryChainResults.reset(qChainKeys);
+            if (useFilter) {
+                // the best assignment per target complex
+                for (const Assignment &assignment : assignments) {
+                    if (!assignment.filterPassed) {
+                        continue;
+                    }
+                    const Assignment *&best = tCompBestAssignment[assignment.filterTComplexId];
+                    if (best == NULL || assignment.filterAdjustAlnLen > best->filterAdjustAlnLen) {
+                        best = &assignment;
+                    }
                 }
-                for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
-                    resultToWrite.clear();
-                    unsigned int & qKey = qChainKeys[qChainKeyIdx];
-                    for(const auto &pair : tCompBestAssignment) {
-                        const Assignment &assignment = pair.second.first;
-                        currentResultToWrite.clear();
-                        assignment.getChainToChainResult(qKey, currentResultToWrite);
-                        if (currentResultToWrite.empty()) {
-                            continue;
-                        }
-                        getResult(resultToWrite, currentResultToWrite, assignment);
-                    }   
-                    resultWriter.writeData(resultToWrite.c_str(), resultToWrite.length(), qKey, thread_idx);
+                for (const auto &pair : tCompBestAssignment) {
+                    queryChainResults.add(*pair.second);
                 }
             } else {
-                // for each assignment
-                for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                    Assignment &assignment = assignments[assignmentId];
-                    assignment.assignmentId = assignmentId;
-                }
-                for (size_t qChainKeyIdx = 0; qChainKeyIdx < qChainKeys.size(); qChainKeyIdx++) {
-                    resultToWrite.clear();
-                    unsigned int & qKey = qChainKeys[qChainKeyIdx];
-                    for (unsigned int assignmentId = 0; assignmentId < assignments.size(); assignmentId++){
-                        Assignment &assignment = assignments[assignmentId];
-                        // --min-aligned-chains is applied even without the filtering parameters
-                        if (assignment.chainToChainResults.size() < (size_t)par.minAlignedChains) {
-                            continue;
-                        }
-                        currentResultToWrite.clear();
-                        assignment.getChainToChainResult(qKey, currentResultToWrite);
-                        if (currentResultToWrite.empty()) {
-                            continue;
-                        }
-                        getResult(resultToWrite, currentResultToWrite, assignment);
-                    }   
-                    resultWriter.writeData(resultToWrite.c_str(), resultToWrite.length(), qKey, thread_idx);
+                for (Assignment &assignment : assignments) {
+                    // --min-aligned-chains is applied even without the filtering parameters
+                    if (assignment.chainToChainResults.size() >= (size_t) par.minAlignedChains) {
+                        queryChainResults.add(assignment);
+                    }
+                    std::vector<resultToWriteWithKey_t>().swap(assignment.chainToChainResults);
                 }
             }
+            queryChainResults.write(qChainKeys, resultWriter, thread_idx);
 
-            alignmentLinesMap.clear();
+            queryLines.clear();
             assignments.clear();
-            currentResultToWrite.clear();
-            resultToWrite.clear();
             tCompBestAssignment.clear();
             progress.updateProgress();
         }
+        releaseSpareThreads(1);
     }
     alnDbr.close();
     delete t3DiDbr;
