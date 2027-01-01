@@ -7,15 +7,7 @@
 
 const unsigned int NOT_AVAILABLE_CHAIN_KEY = std::numeric_limits<uint32_t>::max();
 const float MAX_ASSIGNED_CHAIN_RATIO = 1.0;
-const double TOO_SMALL_MEAN = 1.0;
-const double TOO_SMALL_CV = 0.1;
-const double FILTERED_OUT = 0.0;
-const unsigned int INITIALIZED_LABEL = 0;
-const unsigned int MIN_PTS = 2;
-const float LEARNING_RATE = 0.1;
-const float TM_SCORE_MARGIN = 0.7;
 const unsigned int MULTIPLE_CHAINED_COMPLEX = 2;
-const unsigned int SIZE_OF_SUPERPOSITION_VECTOR = 12;
 const int SKIP_MONOMERS = 1;
 typedef std::pair<std::string, std::string> compNameChainName_t;
 typedef std::map<unsigned int, unsigned int> chainKeyToComplexId_t;
@@ -26,94 +18,36 @@ typedef std::string chainName_t;
 typedef std::pair<unsigned int, resultToWrite_t> resultToWriteWithKey_t;
 typedef std::map<unsigned int, chainName_t> chainKeyToChainName_t;
 typedef std::pair<unsigned int, unsigned int> chainToResidue;
-typedef std::map<std::pair<unsigned int, unsigned int>, std::string> alignmentLinesMap_t;
 
-struct Chain {
-    Chain() {}
-    Chain(unsigned int complexId, unsigned int chainKey) : complexId(complexId), chainKey(chainKey) {}
-    unsigned int complexId;
-    unsigned int chainKey;
-    std::vector<float> caVecX;
-    std::vector<float> caVecY;
-    std::vector<float> caVecZ;
+struct RigidTransform {
+    // rotation, row by row
+    float R[9];
+    float T[3];
+
+    inline void apply(float x, float y, float z, float &ox, float &oy, float &oz) const {
+        ox = R[0] * x + R[1] * y + R[2] * z + T[0];
+        oy = R[3] * x + R[4] * y + R[5] * z + T[1];
+        oz = R[6] * x + R[7] * y + R[8] * z + T[2];
+    }
 };
 
+// One chain-to-chain alignment of a complex pair. Coordinates are not copied: they are read through
+// qPool/dbPool and the matched residues. The output columns are parsed again from line.
 struct ChainToChainAln {
-    ChainToChainAln() {}
-    ChainToChainAln(Chain &queryChain, Chain &targetChain, float *qCaData, float *dbCaData, Matcher::result_t &alnResult, TMaligner::TMscoreResult &tmResult) : qChain(queryChain), dbChain(targetChain), tmScore((float)tmResult.tmscore) {
-        alnLength = alnResult.alnLength;
-        matches = 0;
-        unsigned int qPos = alnResult.qStartPos;
-        unsigned int dbPos = alnResult.dbStartPos;
-        unsigned int qXPos = 0;
-        unsigned int qYPos = alnResult.qLen;
-        unsigned int qZPos = alnResult.qLen * 2;
-        unsigned int dbXPos = 0;
-        unsigned int dbYPos = alnResult.dbLen;
-        unsigned int dbZPos = alnResult.dbLen * 2;
-        for (char cigar : alnResult.backtrace) {
-            switch (cigar) {
-                case 'M':
-                    matches++;
-                    qChain.caVecX.emplace_back(qCaData[qXPos + qPos]);
-                    qChain.caVecY.emplace_back(qCaData[qYPos + qPos]);
-                    qChain.caVecZ.emplace_back(qCaData[qZPos + qPos++]);
-                    dbChain.caVecX.emplace_back(dbCaData[dbXPos + dbPos]);
-                    dbChain.caVecY.emplace_back(dbCaData[dbYPos + dbPos]);
-                    dbChain.caVecZ.emplace_back(dbCaData[dbZPos + dbPos++]);
-                    break;
-                case 'I':
-                    qPos++;
-                    break;
-                case 'D':
-                    dbPos++;
-                    break;
-            }
-        }
-        char buffer[4096];
-        label = INITIALIZED_LABEL;
-        superposition[0] = tmResult.u[0][0];
-        superposition[1] = tmResult.u[0][1];
-        superposition[2] = tmResult.u[0][2];
-        superposition[3] = tmResult.u[1][0];
-        superposition[4] = tmResult.u[1][1];
-        superposition[5] = tmResult.u[1][2];
-        superposition[6] = tmResult.u[2][0];
-        superposition[7] = tmResult.u[2][1];
-        superposition[8] = tmResult.u[2][2];
-        superposition[9] = tmResult.t[0];
-        superposition[10] = tmResult.t[1];
-        superposition[11] = tmResult.t[2];
-        size_t len = Matcher::resultToBuffer(buffer, alnResult, true, true, false);
-        resultToWrite.append(buffer, len-1);
-    }
-
-    Chain qChain;
-    Chain dbChain;
+    // alignment record in the alignment database
+    const char *line;
+    // the (qPos, dbPos, length) triples of consecutive matches are matchRuns[runPool][runStart, runStart + runCount)
+    size_t runStart;
+    unsigned int runCount;
+    unsigned int runPool;
+    unsigned int qChainKey;
+    unsigned int dbChainKey;
+    unsigned int qPool;
+    unsigned int dbPool;
     unsigned int matches;
-    unsigned int alnLength;
-    resultToWrite_t resultToWrite;
-    double superposition[SIZE_OF_SUPERPOSITION_VECTOR];
-    unsigned int label;
     float tmScore;
-
-    float getDistance(const ChainToChainAln &o) const {
-        float dist = 0;
-        for (size_t i=0; i<SIZE_OF_SUPERPOSITION_VECTOR; i++) {
-            dist += std::pow(superposition[i] - o.superposition[i], 2);
-        }
-        return std::sqrt(dist);
-    }
-
-    void free() {
-        qChain.caVecX.clear();
-        qChain.caVecY.clear();
-        qChain.caVecZ.clear();
-        dbChain.caVecX.clear();
-        dbChain.caVecY.clear();
-        dbChain.caVecZ.clear();
-        resultToWrite.clear();
-    }
+    // moves the target chain onto the query chain
+    RigidTransform superposition;
 };
 
 struct ScoreComplexResult {
